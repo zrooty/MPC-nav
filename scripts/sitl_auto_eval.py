@@ -43,16 +43,16 @@ from hardware import mavlink_driver as d   # connection, threads, Shared, consta
 from mpc_nav.stats import rms as _rms
 
 # ====================== EVALUATION PARAMETERS (EDIT HERE) ==============
-MODES             = ["l1", "pid", "blend"]    # controllers to test, in order
+MODES             = ["l1", "pid", "blend"]    # controllers to test, in order ["l1", "pid", "blend"]
 MODE_DISPLAY      = {"blend": "MPC"}          # display-name overrides for titles / legends
 N_CIRCLES         = 2          # full orbits to fly per controller
-PLOT_LAST_SAMPLES = 1500       # how many trailing samples to plot/score (last N data points)
-WIND_LABEL        = "wind: 3 m/s" # shown in titles/report (set SIM_WIND_SPD=0 in SITL)
+PLOT_LAST_SAMPLES = 1000       # how many trailing samples to plot/score (last N data points)
+WIND_LABEL        = "wind: 0 m/s" # shown in titles/report (set SIM_WIND_SPD=0 in SITL)
 
 SAMPLE_HZ         = 20.0       # trajectory recording rate [Hz]
 
 # Each run is preceded by RTL so every controller starts from the SAME base state.
-RTL_SETTLE_S      = 5.0       # seconds in RTL between runs (roll override released)
+RTL_SETTLE_S      = 10.0       # seconds in RTL between runs (roll override released)
 
 # Capture gating: start counting circles only once the vehicle is ON the orbit.
 CAPTURE_TOL_FRAC  = 0.05       # |rho-R| < 5% R counts as "captured"
@@ -63,7 +63,7 @@ COUNT_TIMEOUT_S   = 300.0      # safety cap on the counting phase per controller
 MIN_AIRBORNE_ALT  = 20.0       # [m] consider airborne above this altitude
 SETTLE_AFTER_TX_S = 3.0        # let FBWB + RC override settle after re-engaging
 
-RUN_DIR = _dt.datetime.now().strftime("logs/auto_eval_%Y%m%d-%H%M%S")
+RUN_DIR = _dt.datetime.now().strftime("logs/auto_eval_%Y%m%d-%H%M%S")  # tag appended in main() once args are known
 
 # CSV schema — IDENTICAL to mavlink_driver.py's logger_thread, so each controller's
 # per-run log matches the files under logs/logs_run_*/.
@@ -397,11 +397,31 @@ def write_report(results: dict, masks: dict, mets: dict, path) -> str:
 
 # ====================== Main ==========================================
 def main():
+    global WIND_LABEL, RUN_DIR
+    radius_override = float(sys.argv[1]) if len(sys.argv) > 1 else None
+    if radius_override is not None:
+        d.LOITER_R = radius_override   # override driver default, e.g. `... 120`
+    wind_spd  = float(sys.argv[2]) if len(sys.argv) > 2 else None  # m/s, e.g. `... 120 2 1`
+    wind_turb = float(sys.argv[3]) if len(sys.argv) > 3 else 0.0   # m/s turbulence (SIM_WIND_TURB)
+    wind_dir  = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0   # deg, optional 5th arg
+    if wind_spd is not None:
+        WIND_LABEL = f"wind: {wind_spd:.0f} m/s"
+    tag = f"_r{int(d.LOITER_R)}_w{wind_spd:.0f}" if wind_spd is not None else f"_r{int(d.LOITER_R)}"
+    RUN_DIR += tag
     os.makedirs(RUN_DIR, exist_ok=True)
     print(f"[EVAL] Output dir: {RUN_DIR}")
     print(f"[EVAL] Modes: {MODES}  | {N_CIRCLES} circles each, plotting last {PLOT_LAST_SAMPLES} samples")
 
     m = d.connect_mavlink(d.MAVLINK_URL)
+    if wind_spd is not None:
+        # SITL-only simulation params (SIM_*); no-op / harmless on real hardware.
+        for name, val in (("SIM_WIND_SPD", wind_spd), ("SIM_WIND_DIR", wind_dir),
+                          ("SIM_WIND_TURB", wind_turb)):
+            m.mav.param_set_send(m.target_system, m.target_component, name.encode(),
+                                  val, d.mavutil.mavlink.MAV_PARAM_TYPE_REAL32)
+        time.sleep(1.0)   # let SITL apply before the capture phase starts
+        print(f"[EVAL] Set SIM_WIND_SPD={wind_spd:.1f} m/s  SIM_WIND_DIR={wind_dir:.0f} deg  "
+              f"SIM_WIND_TURB={wind_turb:.1f} m/s")
     S = d.Shared()
     S.tx_enable = False            # don't grab roll until we explicitly engage
 

@@ -65,7 +65,7 @@ slew_limit_deg_s = 80.0
 # error (-20%) at the cost of only +1.1 deg/s bank-rate roughness.
 # Shorter lookahead L1_dist=(1/pi)*0.80*12*21=64m (71%R vs 96%R at T=17)
 # improves constant-wind rejection without becoming too aggressive.
-L1_period  = 12.0
+L1_period  = 13.0
 L1_damping = 0.80
 
 # --------------- PI loiter baseline ----------------------------------
@@ -83,8 +83,8 @@ PI_centripetal_ff = True      # add atan(Vg²/(g·R)) steady-state bank feed-for
 # rdot = radial velocity (Ahat·v_g); the Kd term is the cross-track-rate
 # damping that the pure PI lacks (analogue of L1's Kv). This baseline holds
 # the circle. See .docs/pi_baseline_notes.md.
-PID_Kp            = 0.030     # [rad/m]       swept best: Kp=0.025, Kd=0.10, Ki=0.0
-PID_Kd            = 0.100     # [rad/(m/s)]  damping on radial velocity
+PID_Kp            = 0.040     # [rad/m]       swept best: Kp=0.025, Kd=0.10, Ki=0.0
+PID_Kd            = 0.150     # [rad/(m/s)]  damping on radial velocity
 PID_Ki            = 0.001     # [rad/(m·s)]  Ki=0 wins: centripetal FF handles SS offset
 PID_centripetal_ff = True
 

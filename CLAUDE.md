@@ -85,9 +85,9 @@ CLI flags. Change behaviour there.
   (`k_thrust=9` capped airspeed at 10.6 m/s — old value). Two MPC params are
   tied to this speed and were re-tuned for it: `N_horizon=40` (shorter overshoots
   capture on the R=90 m orbit) and `w_du=300` (smaller makes the bank command
-  rough). See [docs/mpc_retune_va21.md](docs/mpc_retune_va21.md).
+  rough).
 - **PI is intentionally unstable** — kept as a documented negative baseline, not
-  a bug to fix. See [docs/pi_baseline_notes.md](docs/pi_baseline_notes.md).
+  a bug to fix.
 - **Windows console is cp1252** — don't `print()` non-ASCII (λ, →, °). It raises
   `UnicodeEncodeError`. File writes use `encoding="utf-8"` and are fine.
 - **Markdown tables**: never put a raw `|` in a cell (e.g. `|e_t|`) — it breaks
@@ -104,15 +104,8 @@ CLI flags. Change behaviour there.
 - [scripts/](scripts/) — runnable tools/diagnostics: `sitl_auto_eval.py` (SITL
   evaluation, imports `hardware.mavlink_driver`), `tune_l1.py`, `plot_mavlog.py`,
   `lqr_roll_step.py` (roll inner-loop step response).
-- [docs/](docs/) — design/tuning notes; `docs/refs/` holds reference PDFs (gitignored).
+- [docs/](docs/) — `docs/refs/` holds reference PDFs (gitignored).
 - [legacy/](legacy/) — archived monolithic versions; do not edit.
-
-## Docs
-
-- [docs/mpc_retune_va21.md](docs/mpc_retune_va21.md) — MPC horizon + `w_du`
-  re-tuning at 21 m/s (diagnosis, sweeps, results).
-- [docs/pi_baseline_notes.md](docs/pi_baseline_notes.md) — why naive PI diverges.
-- [docs/sitl_test_protocol.md](docs/sitl_test_protocol.md) — SITL test protocol.
 
 ## Tuning workflow
 
@@ -122,3 +115,13 @@ diagnosis scripts referenced in `docs/`). General pattern: set
 `simulation` module, run `build_controllers()` + `simulate()`, score from
 `crosstrack_series`. Write best values back into `config.py` with a comment
 explaining why.
+
+## graphify
+
+This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
+
+Rules:
+- For codebase questions, first run `graphify query "<question>"` when graphify-out/graph.json exists. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<concept>"` for focused concepts. These return a scoped subgraph, usually much smaller than GRAPH_REPORT.md or raw grep output.
+- If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
+- Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
+- After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
