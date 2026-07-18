@@ -9,14 +9,39 @@ Memory (tracemalloc/RSS) is tracked for MPC only; L1/PID allocations are trivial
 Run from repo root:
     python scripts/bench_mpc_memory.py
     python scripts/bench_mpc_memory.py --mavlink udp:172.24.32.1:14550   # + link latency (SITL up)
+
+Output is printed to the terminal AND saved to logs/bench_mpc_memory_<timestamp>.txt.
 """
-import os, sys, math, tracemalloc, time
+import os, sys, math, tracemalloc, time, datetime as _dt
 import numpy as np
 import psutil
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
+
+# ponytail: always-on file logging via stdout tee, no --no-log flag; add one if
+# a run ever needs to suppress the file.
+_LOG_PATH = os.path.join(_REPO_ROOT, "logs",
+                          f"bench_mpc_memory_{_dt.datetime.now():%Y%m%d-%H%M%S}.txt")
+os.makedirs(os.path.dirname(_LOG_PATH), exist_ok=True)
+_log_f = open(_LOG_PATH, "w", encoding="utf-8")
+
+
+class _Tee:
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, s):
+        for st in self.streams:
+            st.write(s)
+
+    def flush(self):
+        for st in self.streams:
+            st.flush()
+
+
+sys.stdout = _Tee(sys.__stdout__, _log_f)
 
 from mpc_nav.geometry import CirclePath
 from mpc_nav.l1_loiter import L1Loiter
@@ -101,9 +126,18 @@ def paced(step_fn, n=PACED_STEPS):
 def mavlink_latency(url, n=50):
     """One-way MAVLink latency via TIMESYNC roundtrip (RTT/2). Needs live SITL."""
     from pymavlink import mavutil
-    m = mavutil.mavlink_connection(url)
+    try:
+        m = mavutil.mavlink_connection(url)
+    except Exception as exc:
+        # socket/bind/URL-parse errors land here, e.g. bad "udp:host:port"
+        # syntax or a port already in use (udpin: server mode).
+        raise ConnectionError(f"couldn't open '{url}': {exc}") from exc
     if m.wait_heartbeat(timeout=5) is None:
-        raise TimeoutError("no heartbeat")
+        # connection object was created fine, but no MAVLink heartbeat showed
+        # up in 5s: UDP is connectionless, so this (not the open() call above)
+        # is where a wrong IP/port, closed firewall, or SITL-not-running shows up.
+        raise TimeoutError(f"no heartbeat from '{url}' within 5s "
+                            f"(check IP/port, SITL running, firewall/UDP reachability)")
     lat = []
     for _ in range(n):
         t0 = time.perf_counter()
@@ -198,3 +232,6 @@ for s in top[:6]:
     if s.size_diff > 0:
         print(f"    +{s.size_diff/1024:6.1f} KB  {s.traceback[0]}")
 print("=" * 56)
+print(f"  Log saved to: {_LOG_PATH}")
+sys.stdout = sys.__stdout__   # restore before closing so shutdown flush doesn't hit a closed file
+_log_f.close()
