@@ -6,13 +6,23 @@ drives 1500 steps per controller (MPC / L1 / PID) on a steady-state orbit,
 matching SITL conditions (PLOT_LAST_SAMPLES = 1500 in sitl_auto_eval.py).
 Memory (tracemalloc/RSS) is tracked for MPC only; L1/PID allocations are trivial.
 
+The timing sweep and paced loop repeat --repeats times (independent trials) so
+the report includes run-to-run std, not just within-run percentiles — a single
+run can't back a reproducibility claim.
+
 Run from repo root:
     python scripts/bench_mpc_memory.py
+    python scripts/bench_mpc_memory.py --repeats 5
     python scripts/bench_mpc_memory.py --mavlink udp:172.24.32.1:14550   # + link latency (SITL up)
 
-Output is printed to the terminal AND saved to logs/bench_mpc_memory_<timestamp>.txt.
+Runtime scales with --repeats: each repeat re-runs the 1500-call timing sweep
+(dominated by MPC's solve time) plus a 60 s real-time-paced loop (20 s x 3
+controllers). On a Jetson Nano, expect ~2-3 min per repeat.
+
+Output is a Markdown report, printed to the terminal AND saved to
+logs/bench_mpc_memory_<timestamp>.md.
 """
-import os, sys, math, tracemalloc, time, datetime as _dt
+import os, sys, math, tracemalloc, time, datetime as _dt, platform, statistics, subprocess
 import numpy as np
 import psutil
 
@@ -20,33 +30,19 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-# ponytail: always-on file logging via stdout tee, no --no-log flag; add one if
-# a run ever needs to suppress the file.
-_LOG_PATH = os.path.join(_REPO_ROOT, "logs",
-                          f"bench_mpc_memory_{_dt.datetime.now():%Y%m%d-%H%M%S}.txt")
-os.makedirs(os.path.dirname(_LOG_PATH), exist_ok=True)
-_log_f = open(_LOG_PATH, "w", encoding="utf-8")
-
-
-class _Tee:
-    def __init__(self, *streams):
-        self.streams = streams
-
-    def write(self, s):
-        for st in self.streams:
-            st.write(s)
-
-    def flush(self):
-        for st in self.streams:
-            st.flush()
-
-
-sys.stdout = _Tee(sys.__stdout__, _log_f)
-
 from mpc_nav.geometry import CirclePath
 from mpc_nav.l1_loiter import L1Loiter
 from mpc_nav.ltv_mpc import LTVMPC_OSQP, MPCWeights
 from mpc_nav.pid_loiter import PIDLoiter
+
+
+def _arg(flag, default, cast=str):
+    if flag in sys.argv:
+        return cast(sys.argv[sys.argv.index(flag) + 1])
+    return default
+
+
+REPEATS = _arg("--repeats", 3, int)
 
 # ── same as mavlink_driver.py ──────────────────────────────────────────────
 N_STEPS   = 1500
@@ -154,18 +150,43 @@ def mavlink_latency(url, n=50):
     return np.array(lat)
 
 
+def _nvpmodel():
+    """Best-effort Jetson power-mode read; harmless no-op on non-Jetson hosts."""
+    try:
+        out = subprocess.run(["nvpmodel", "-q"], capture_output=True, text=True, timeout=3)
+        return out.stdout.strip().replace("\n", "; ") if out.returncode == 0 else "n/a"
+    except Exception:
+        return "n/a (not Jetson or nvpmodel unavailable)"
+
+
+DEVICE_INFO = {
+    "Host": platform.node(),
+    "Platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
+    "Python": platform.python_version(),
+    "CPU cores": psutil.cpu_count(logical=True),
+    "Power mode (nvpmodel)": _nvpmodel(),
+}
+
 proc = psutil.Process(os.getpid())
 
 step_mpc = lambda x, u: mpc.step(x[:4], wind, u, V_meas=Va)[0]
 step_l1  = lambda x, u: l1.command(x, path, Va, wind)
 step_pid = lambda x, u: pid.command(x, path, Va, wind)
+STEP_FNS = [("MPC", step_mpc), ("L1", step_l1), ("PID", step_pid)]
 
-# — timing sweeps FIRST, without tracemalloc (it inflates solve time ~2x) —
-call_ms = bench(step_mpc)
-l1_ms   = bench(step_l1)
-pid_ms  = bench(step_pid)
+# — timing sweep + paced loop, repeated REPEATS times (independent trials) —
+timing_runs = {name: [] for name, _ in STEP_FNS}   # per repeat: array of N_STEPS samples
+paced_runs  = {name: [] for name, _ in STEP_FNS}    # per repeat: (jitter array, cpu_pct)
 
-# — memory sweep (MPC only; timing of this run is discarded) —
+for r in range(REPEATS):
+    print(f"[run {r + 1}/{REPEATS}] timing sweep ({N_STEPS} calls x {len(STEP_FNS)} controllers)...")
+    for name, fn in STEP_FNS:
+        timing_runs[name].append(bench(fn))
+    print(f"[run {r + 1}/{REPEATS}] paced 10 Hz loop ({PACED_STEPS} steps x {len(STEP_FNS)} controllers)...")
+    for name, fn in STEP_FNS:
+        paced_runs[name].append(paced(fn))
+
+# — memory sweep (MPC only, single pass — footprint is deterministic, not repeated) —
 rss_before = proc.memory_info().rss
 tracemalloc.start()
 snap_pre = tracemalloc.take_snapshot()
@@ -175,11 +196,6 @@ current_b, peak_b = tracemalloc.get_traced_memory()
 tracemalloc.stop()
 rss_after = proc.memory_info().rss
 top = snap_post.compare_to(snap_pre, "lineno")
-
-# — paced 10 Hz loop: jitter + CPU utilization per controller —
-proc.cpu_percent(interval=None)   # prime the meter
-paced_res = {name: paced(fn) for name, fn in
-             [("MPC", step_mpc), ("L1", step_l1), ("PID", step_pid)]}
 
 # — optional MAVLink latency (pass --mavlink <url> with SITL running) —
 mav_lat = None
@@ -191,47 +207,103 @@ if "--mavlink" in sys.argv:
         mav_lat = exc
 
 
-def _stats(name, ms):
-    print(f"    {name:<4}  mean {ms.mean():7.3f}   median {np.median(ms):7.3f}"
-          f"   p95 {np.percentile(ms, 95):7.3f}   max {ms.max():7.3f} ms")
+def _agg_timing(name):
+    all_samples = np.concatenate(timing_runs[name])           # within-run distribution
+    run_means = [a.mean() for a in timing_runs[name]]          # across-run reproducibility
+    return {
+        "mean": all_samples.mean(), "median": np.median(all_samples),
+        "p95": np.percentile(all_samples, 95), "max": all_samples.max(),
+        "run_std": statistics.pstdev(run_means) if len(run_means) > 1 else 0.0,
+    }
 
-print()
-print("=" * 56)
-print(f"  MPC Memory Benchmark  — {N_STEPS} calls, N=40, 4-state, R={LOITER_R:.0f}m")
-print("=" * 56)
-print(f"  tracemalloc peak     : {peak_b/1024:.1f} KB")
-print(f"  tracemalloc net      : {current_b/1024:.1f} KB")
-print(f"  RSS delta (calls)    : {(rss_after-rss_before)/1024:.1f} KB")
-print(f"  RSS total after init : {rss_after/1024/1024:.1f} MB")
-print()
-print(f"  Solve time per call  (Ts budget = {Ts*1000:.0f} ms):")
-_stats("MPC", call_ms)
-_stats("L1",  l1_ms)
-_stats("PID", pid_ms)
-print(f"    MPC headroom: {Ts*1000-call_ms.mean():.1f} ms (mean)")
-print()
-print(f"  Paced 10 Hz loop ({PACED_STEPS} steps): jitter (dt-Ts) + CPU:")
-for name, (jit, cpu_pct) in paced_res.items():
-    print(f"    {name:<4}  jitter mean {jit.mean():7.3f}   std {jit.std():6.3f}"
-          f"   p95 {np.percentile(jit, 95):7.3f}   max {jit.max():7.3f} ms"
-          f"   cpu {cpu_pct:5.1f}%")
-print()
-if mav_lat is None:
-    print("  MAVLink latency      : skipped (run with --mavlink <url>, SITL up)")
-elif isinstance(mav_lat, Exception):
-    print(f"  MAVLink latency      : FAILED ({mav_lat})")
-elif len(mav_lat) == 0:
-    print("  MAVLink latency      : no TIMESYNC replies (autopilot may not echo)")
-else:
-    print(f"  MAVLink latency (RTT/2, n={len(mav_lat)}):")
-    print(f"    mean {mav_lat.mean():.2f}   median {np.median(mav_lat):.2f}"
-          f"   p95 {np.percentile(mav_lat, 95):.2f}   max {mav_lat.max():.2f} ms")
-print()
-print("  Top tracemalloc delta (by file):")
+
+def _agg_paced(name):
+    jit = np.concatenate([j for j, _ in paced_runs[name]])
+    cpu_vals = [c for _, c in paced_runs[name]]
+    return {
+        "jit_mean": jit.mean(), "jit_std": jit.std(),
+        "jit_p95": np.percentile(jit, 95), "jit_max": jit.max(),
+        "cpu_mean": statistics.mean(cpu_vals),
+        "cpu_std": statistics.pstdev(cpu_vals) if len(cpu_vals) > 1 else 0.0,
+    }
+
+
+lines = []
+
+
+def md(s=""):
+    lines.append(s)
+
+
+md("# MPC Compute Benchmark")
+md()
+md(f"Generated: {_dt.datetime.now():%Y-%m-%d %H:%M:%S}  \n"
+   f"Repeats: {REPEATS}  |  Ts budget: {Ts * 1000:.0f} ms  |  "
+   f"Samples/repeat: {N_STEPS} (timing), {PACED_STEPS} (paced)  |  Loiter R: {LOITER_R:.0f} m")
+md()
+md("## Environment")
+md()
+md("| Field | Value |")
+md("|---|---|")
+for k, v in DEVICE_INFO.items():
+    md(f"| {k} | {v} |")
+md()
+md("## Solve time per call (ms)")
+md()
+md("| Controller | Mean | Median | p95 | Max | Std across repeats | Headroom (mean) | Headroom (worst-case) |")
+md("|---|---:|---:|---:|---:|---:|---:|---:|")
+for name, _ in STEP_FNS:
+    s = _agg_timing(name)
+    md(f"| {name} | {s['mean']:.3f} | {s['median']:.3f} | {s['p95']:.3f} | {s['max']:.3f} "
+       f"| {s['run_std']:.3f} | {Ts * 1000 - s['mean']:.1f} | {Ts * 1000 - s['max']:.1f} |")
+md()
+md("## Paced 10 Hz loop — jitter (dt-Ts, ms) & CPU (%)")
+md()
+md("| Controller | Jitter mean | Jitter std | Jitter p95 | Jitter max | CPU mean | CPU std across repeats |")
+md("|---|---:|---:|---:|---:|---:|---:|")
+for name, _ in STEP_FNS:
+    s = _agg_paced(name)
+    md(f"| {name} | {s['jit_mean']:.3f} | {s['jit_std']:.3f} | {s['jit_p95']:.3f} | {s['jit_max']:.3f} "
+       f"| {s['cpu_mean']:.1f}% | {s['cpu_std']:.1f}% |")
+md()
+md("## Memory (MPC only — L1/PID allocations are trivial, not tracked)")
+md()
+md("| Metric | Value |")
+md("|---|---|")
+md(f"| tracemalloc peak | {peak_b / 1024:.1f} KB |")
+md(f"| tracemalloc net | {current_b / 1024:.1f} KB |")
+md(f"| RSS delta (single memory pass) | {(rss_after - rss_before) / 1024:.1f} KB |")
+md(f"| RSS total after init | {rss_after / 1024 / 1024:.1f} MB |")
+md()
+md("Top tracemalloc deltas:")
+md()
 for s in top[:6]:
     if s.size_diff > 0:
-        print(f"    +{s.size_diff/1024:6.1f} KB  {s.traceback[0]}")
-print("=" * 56)
-print(f"  Log saved to: {_LOG_PATH}")
-sys.stdout = sys.__stdout__   # restore before closing so shutdown flush doesn't hit a closed file
-_log_f.close()
+        md(f"- +{s.size_diff / 1024:.1f} KB — `{s.traceback[0]}`")
+md()
+md("## MAVLink latency (RTT/2)")
+md()
+if mav_lat is None:
+    md("Skipped — run with `--mavlink <url>` while SITL/FC is up.")
+elif isinstance(mav_lat, Exception):
+    md(f"**FAILED:** {mav_lat}")
+elif len(mav_lat) == 0:
+    md("No TIMESYNC replies (autopilot may not echo).")
+else:
+    md(f"n = {len(mav_lat)}")
+    md()
+    md("| Mean | Median | p95 | Max |")
+    md("|---:|---:|---:|---:|")
+    md(f"| {mav_lat.mean():.2f} | {np.median(mav_lat):.2f} | "
+       f"{np.percentile(mav_lat, 95):.2f} | {mav_lat.max():.2f} |")
+
+report = "\n".join(lines)
+print()
+print(report)
+
+_LOG_PATH = os.path.join(_REPO_ROOT, "logs",
+                          f"bench_mpc_memory_{_dt.datetime.now():%Y%m%d-%H%M%S}.md")
+os.makedirs(os.path.dirname(_LOG_PATH), exist_ok=True)
+with open(_LOG_PATH, "w", encoding="utf-8") as f:
+    f.write(report + "\n")
+print(f"\nLog saved to: {_LOG_PATH}")
