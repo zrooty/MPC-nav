@@ -46,6 +46,11 @@ class CirclePath:
         self.R = float(R)
         self.cw = bool(cw)
 
+    @property
+    def dir_sign(self) -> int:
+        """Standard NED orbit direction sign: +1 for CW (right bank), -1 for CCW."""
+        return +1 if self.cw else -1
+
     def closest_angle(self, p: Tuple[float, float]) -> float:
         r = np.array(p, dtype=float) - np.asarray(self.C, dtype=float)
         return math.atan2(r[1], r[0])

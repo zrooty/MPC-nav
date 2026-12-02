@@ -133,7 +133,7 @@ def _score(m: Dict[str, float]) -> float:
 # Controller factories
 # ======================================================================
 def _l1_dir() -> int:
-    return +1 if config.cw else -1
+    return CirclePath(config.circle_C, config.circle_R, cw=config.cw).dir_sign
 
 
 def _make_l1(period: float, damping: float) -> Callable[[], object]:

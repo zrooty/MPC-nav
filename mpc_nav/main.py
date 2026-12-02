@@ -1,15 +1,16 @@
-"""End-to-end run: build controllers → simulate → metrics → plots → animation."""
+"""End-to-end run: build controllers -> simulate -> metrics -> plots -> animation."""
 from __future__ import annotations
 import pandas as pd
 
 from . import config
-from .io_utils import run_tag, savepath
+from .io_utils import init_run_dir, savepath
 from .simulation import build_controllers, simulate
 from .metrics import prepare_metrics_and_save
 from .plotting import make_static_plots, animate_loiter
 
 
 def main() -> None:
+    run_dir = init_run_dir()
     path, l1_green, l1_orange, mpc, pi, pid, lateral_lqr = build_controllers()
     L1log, MPClog, PIlog, PIDlog, HYBlog, QPlog = simulate(
         path, l1_green, l1_orange, mpc, pi, pid, lateral_lqr)
@@ -24,7 +25,7 @@ def main() -> None:
                        duration_s=config.anim_duration_s,
                        save_gif=config.save_gif, save_mp4=config.save_mp4)
 
-    print(f"Artifacts saved in: {run_tag}")
+    print(f"Artifacts saved in: {run_dir}")
     print(" - traj_compare_with_wind.png, et_compare.png, bank_compare.png, et_series_vs_time.png")
     print(" - metrics_report.md (human-readable)")
     print(" - metrics_compare.csv, metrics_crosstrack.csv, et_series.csv, qp_stats.csv")

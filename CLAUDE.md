@@ -34,8 +34,9 @@ $env:PYTHONPATH = "."; python -m mpc_nav.main
 
 - Entry point: [mpc_nav/main.py](mpc_nav/main.py) → build controllers → simulate
   → metrics → plots → animation.
-- Artefacts land in a fresh `logs/run_<timestamp>/` (created on import of
-  [mpc_nav/io_utils.py](mpc_nav/io_utils.py)).
+- Artefacts land in a fresh `logs/run_<timestamp>/` (created lazily when
+  saving or via `init_run_dir()` in [mpc_nav/io_utils.py](mpc_nav/io_utils.py)
+  — importing `io_utils` has no filesystem side-effects).
 - **For a fast iteration, disable the GIF** (animation dominates runtime):
   ```bash
   python -c "import mpc_nav.config as c; c.make_animation=False; import mpc_nav.main as m; m.main()"
@@ -117,8 +118,10 @@ CLI flags. Change behaviour there.
 
 - [mpc_nav/](mpc_nav/) — core closed-loop simulation library (controllers, plant,
   metrics, plotting). Self-contained; this is what you usually edit.
-- [hardware/](hardware/) — MAVLink/SITL interface: `mavlink_driver.py` (lateral
-  guidance driver, reuses `mpc_nav` controllers) and `rtl_monitor.py`.
+- [hardware/](hardware/) — MAVLink/SITL interface: `driver_config.py`
+  (parameters), `mavlink_io.py` (MAVLink protocol, telemetry reader & actuator
+  sender), `mavlink_driver.py` (lateral guidance orchestrator, reuses `mpc_nav`
+  controllers and re-exports config/IO), and `rtl_monitor.py`.
 - [scripts/](scripts/) — runnable tools/diagnostics: `sitl_auto_eval.py` (SITL
   evaluation, imports `hardware.mavlink_driver`), `tune_l1.py`, `auto_tune.py`,
   `bench_mpc_memory.py`, `plot_mavlog.py`, `lqr_roll_step.py`.

@@ -21,7 +21,7 @@ from .pid_loiter import PIDLoiter
 def build_controllers() -> Tuple[CirclePath, L1Loiter, L1Loiter, LTVMPC_OSQP,
                                  PILoiter, PIDLoiter, LateralLQR]:
     path = CirclePath(config.circle_C, config.circle_R, cw=config.cw)
-    l1_dir = +1 if config.cw else -1   # standard NED: +1 = CW (right bank), -1 = CCW (left bank)
+    l1_dir = path.dir_sign
     l1_green = L1Loiter(config.L1_period, config.L1_damping, config.bank_limit_deg, l1_dir)
     l1_orange = L1Loiter(config.L1_period, config.L1_damping, config.bank_limit_deg, l1_dir)
     weights = MPCWeights(config.w_et, config.w_echi, config.w_mu,

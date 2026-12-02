@@ -62,7 +62,7 @@ mpc = LTVMPC_OSQP(
     Va_min=6.0, Va_max=30.0, Va_lp_tau=1.0, Va_nominal=Va,
     use_w_du_scaling=True,
 )
-sign_dir = +1 if LOITER_CW else -1
+sign_dir = path.dir_sign
 l1  = L1Loiter(13.0, 0.80, 50.0, sign_dir)                       # L1_PERIOD/L1_DAMPING
 pid = PIDLoiter(0.030, 0.002, 0.100, 50.0, sign_dir, Ts,          # PID_KP/KI/KD
                 use_centripetal_ff=True)

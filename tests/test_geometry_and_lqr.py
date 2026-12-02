@@ -42,6 +42,26 @@ class TestNEDGeometry(unittest.TestCase):
         self.assertAlmostEqual(wrap(chi_ccw + math.pi / 2.0), 0.0, places=12)
         self.assertAlmostEqual(echi_ccw, 0.0, places=12)
 
+    def test_circle_path_dir_sign(self) -> None:
+        self.assertEqual(CirclePath((0.0, 0.0), 90.0, cw=True).dir_sign, +1)
+        self.assertEqual(CirclePath((0.0, 0.0), 90.0, cw=False).dir_sign, -1)
+
+    def test_io_utils_lazy_import_no_side_effect(self) -> None:
+        import os
+        import subprocess
+        import sys
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["PYTHONPATH"] = os.getcwd()
+            res = subprocess.run(
+                [sys.executable, "-c", "import mpc_nav.io_utils as io; assert io._run_tag is None"],
+                cwd=tmp, env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "logs")))
+
     def test_radial_kinematics_with_wind(self) -> None:
         path = CirclePath((0.0, 0.0), 90.0, cw=True)
         # At (n=100, e=0), heading North (chi=0) with East crosswind (0, 5)
