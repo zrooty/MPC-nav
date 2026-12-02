@@ -11,8 +11,9 @@ The centripetal feed-forward ``phi_ff`` is the bank required to hold the
 nominal circle at the current groundspeed; the PI term corrects the radial
 error around it.
 
-``dir`` / ``sign_dir`` follow the package convention used by L1Loiter:
-``loiter_direction < 0`` → CW → negative bank.
+``dir`` / ``sign_dir`` follow the standard NED convention used by L1Loiter:
+``loiter_direction > 0`` -> CW -> positive (right) bank;
+``loiter_direction < 0`` -> CCW -> negative (left) bank.
 
 Anti-windup: the integrator is frozen whenever the (unsaturated) bank command
 is past the limit *and* the radial error would push it further into

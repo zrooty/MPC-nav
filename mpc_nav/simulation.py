@@ -1,5 +1,6 @@
 """Closed-loop simulation: builds controllers, runs the time loop, returns logs."""
 from __future__ import annotations
+import math
 from typing import Any, Dict, Tuple
 import numpy as np
 
@@ -20,7 +21,7 @@ from .pid_loiter import PIDLoiter
 def build_controllers() -> Tuple[CirclePath, L1Loiter, L1Loiter, LTVMPC_OSQP,
                                  PILoiter, PIDLoiter, LateralLQR]:
     path = CirclePath(config.circle_C, config.circle_R, cw=config.cw)
-    l1_dir = -1 if config.cw else +1
+    l1_dir = +1 if config.cw else -1   # standard NED: +1 = CW (right bank), -1 = CCW (left bank)
     l1_green = L1Loiter(config.L1_period, config.L1_damping, config.bank_limit_deg, l1_dir)
     l1_orange = L1Loiter(config.L1_period, config.L1_damping, config.bank_limit_deg, l1_dir)
     weights = MPCWeights(config.w_et, config.w_echi, config.w_mu,
@@ -50,13 +51,10 @@ def _step_plant(x: np.ndarray, mu_ref: float, thr_cmd: float,
                 lateral_lqr: LateralLQR, wk: Tuple[float, float]) -> np.ndarray:
     """Advance the 7-state plant one outer step (config.Ts).
 
-    The LQR roll inner loop has a fast closed-loop pole (~-49 rad/s) that is
-    under-sampled at Ts=0.1 s (|s*dt|~5 >> RK4 limit), which leaves a steady
-    bank-tracking bias (e.g. 25.0 deg realised for a 26.5 deg command) and
-    inner-loop ripple. We therefore integrate the plant in
-    ``config.inner_loop_substeps`` sub-steps, recomputing the LQR aileron each
-    sub-step, so the inner loop is sampled fast enough to track exactly. The
-    outer bank reference ``mu_ref`` and ``thr_cmd`` are held over the step.
+    Integrates the plant in ``config.inner_loop_substeps`` sub-steps,
+    recomputing the LQR aileron each sub-step so the roll inner loop is
+    sampled fast enough to track accurately without numerical bias/ripple.
+    The outer bank reference ``mu_ref`` and ``thr_cmd`` are held over the step.
     """
     nsub = max(1, int(config.inner_loop_substeps))
     dt = config.Ts / nsub
@@ -88,9 +86,14 @@ def _throttle_step(V_actual: float, integ: float) -> Tuple[float, float]:
 # Hybrid L1 ↔ MPC mode logic
 # ----------------------------------------------------------------------
 def _hybrid_update(x: np.ndarray, mode: str, ok_cnt: int, blend: float,
-                   blend_rate: float) -> Tuple[str, int, float, float, float]:
+                   blend_rate: float,
+                   wk: Tuple[float, float] = (0.0, 0.0)
+                   ) -> Tuple[str, int, float, float, float]:
     """Advance the hybrid state machine. Returns (mode, ok_cnt, blend, rerr, echi)."""
-    _, rerr, _, echi = orbit_metrics(x[0], x[1], x[2],
+    vgn = x[5] * math.cos(x[2]) + wk[0]
+    vge = x[5] * math.sin(x[2]) + wk[1]
+    chi_g = math.atan2(vge, vgn)
+    _, rerr, _, echi = orbit_metrics(x[0], x[1], chi_g,
                                      config.circle_C, config.circle_R,
                                      ccw=(not config.cw))
     if mode == "CAPTURE_L1":
@@ -133,7 +136,7 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
     x2 = x1.copy()
     x3 = x1.copy()
     x4 = x1.copy()
-    u_prev = 0.0
+    u_prev = float(config.start_bank)
     integ1 = 0.0
     integ2 = 0.0
     integ3 = 0.0
@@ -146,7 +149,10 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
 
     for k in range(steps):
         t = k * config.Ts
-        wk = wind_at(t, state=x2)
+        wk1 = wind_at(t, state=x1)
+        wk2 = wind_at(t, state=x2)
+        wk3 = wind_at(t, state=x3)
+        wk4 = wind_at(t, state=x4)
 
         # ---- Throttle PI for all plants
         thr_cmd1, integ1 = _throttle_step(x1[5], integ1)
@@ -155,11 +161,11 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
         thr_cmd4, integ4 = _throttle_step(x4[5], integ4)
 
         # ---- Bank commands
-        u1 = l1_green.command(x1, path, config.Va_ref, wk)
-        uL1_cap = l1_orange.command(x2, path, config.Va_ref, wk)
-        uMPC, qpinfo = mpc.step(x2[:mpc.nx], wk, u_prev, V_meas=x2[5])
-        u3 = pi.command(x3, path, config.Va_ref, wk)
-        u4 = pid.command(x4, path, config.Va_ref, wk)
+        u1 = l1_green.command(x1, path, config.Va_ref, wk1)
+        uL1_cap = l1_orange.command(x2, path, config.Va_ref, wk2)
+        uMPC, qpinfo = mpc.step(x2[:mpc.nx], wk2, u_prev, V_meas=x2[5])
+        u3 = pi.command(x3, path, config.Va_ref, wk3)
+        u4 = pid.command(x4, path, config.Va_ref, wk4)
 
         QPlog["iter"].append(qpinfo.get("iter", np.nan))
         QPlog["obj"].append(qpinfo.get("obj", np.nan))
@@ -168,7 +174,7 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
         # ---- Hybrid L1 → MPC
         if config.use_hybrid_l1_mpc:
             mode, ok_cnt, blend, rerr, echi = _hybrid_update(
-                x2, mode, ok_cnt, blend, blend_rate)
+                x2, mode, ok_cnt, blend, blend_rate, wk2)
             u2 = (1.0 - blend) * uL1_cap + blend * uMPC
         else:
             rerr = 0.0
@@ -182,10 +188,10 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
 
         # ---- 7-state plant integration with sub-stepped LQR inner loop
         #      (LQR mu_ref → aileron recomputed each sub-step inside _step_plant)
-        x1 = _step_plant(x1, u1, thr_cmd1, lateral_lqr, wk)
-        x2 = _step_plant(x2, u2_applied, thr_cmd2, lateral_lqr, wk)
-        x3 = _step_plant(x3, u3, thr_cmd3, lateral_lqr, wk)
-        x4 = _step_plant(x4, u4, thr_cmd4, lateral_lqr, wk)
+        x1 = _step_plant(x1, u1, thr_cmd1, lateral_lqr, wk1)
+        x2 = _step_plant(x2, u2_applied, thr_cmd2, lateral_lqr, wk2)
+        x3 = _step_plant(x3, u3, thr_cmd3, lateral_lqr, wk3)
+        x4 = _step_plant(x4, u4, thr_cmd4, lateral_lqr, wk4)
 
         # ---- Logging
         for log, xk, uk in ((L1log, x1, u1), (MPClog, x2, u2_applied),

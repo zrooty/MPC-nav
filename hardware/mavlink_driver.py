@@ -48,7 +48,7 @@ STALE_TIMEOUT    = 0.7      # state freshness guard [s]
 # Path (circle) — used by both L1 & MPC
 LOITER_C   = (0.0, 0.0)     # (N,E) [m]
 LOITER_R   = 180.0          # [m]
-LOITER_CW  = False           # True: clockwise
+LOITER_CW  = True            # True: clockwise (+right bank), False: CCW (-left bank)
 
 # L1 settings — scaled for THIS driver's operating point (R=180 m, Va~22 m/s),
 # NOT the sim's (R=90, Va=21). Sim-tuned L1 is T=12/zeta=0.80 with lookahead
@@ -164,9 +164,9 @@ def euler_to_quaternion(roll, pitch, yaw):
     ]
 
 def mu_ff_circle(Vg, R, ccw, rerr, echi, prev_sign=None):
-    # bank orbit ideal + bias radial halus + histeresis tanda
+    # bank orbit ideal + bias radial halus + histeresis tanda (NED: CW=+1, CCW=-1)
     g = 9.80665
-    s = +1.0 if ccw else -1.0          # ccw True → +1
+    s = -1.0 if ccw else +1.0          # standard NED: CW (ccw=False) -> +1 right bank
     mu_orbit = math.atan2(Vg*Vg, g*max(R, 1.0))  # >0
     # bias radial: dorong balik ke lingkaran (tanda mengikuti arah putar)
     bias = FF_R_BIAS * math.tanh(rerr / max(1e-6, 0.25*R))
@@ -250,7 +250,7 @@ class NavState:
     vN: float=0.0; vE: float=0.0
     Vg: float=0.0
     Va: float=0.0
-    roll: float=0.0; pitch: float=0.0; yaw: float=0.0
+    roll: float=0.0; pitch: float=0.0; yaw: float=0.0; rollspeed: float=0.0
     psi: float=0.0
     cog_deg: Optional[float]=None
     alt: float=0.0; vz: float=0.0
@@ -328,7 +328,8 @@ def state_reader(m: mavutil.mavfile, S: Shared):
                     st.wind_dir_rad=math.radians(float(getattr(msg,"direction", 0.0)))
                 except Exception: pass
             elif tname=="ATTITUDE":
-                st.roll=float(msg.roll); st.pitch=float(msg.pitch); st.yaw=float(msg.yaw); st.ts=tnow
+                st.roll=float(msg.roll); st.pitch=float(msg.pitch); st.yaw=float(msg.yaw)
+                st.rollspeed=float(getattr(msg, "rollspeed", 0.0)); st.ts=tnow
             elif tname=="NAV_CONTROLLER_OUTPUT":
                 try: st.nav_pitch_deg=float(msg.nav_pitch)
                 except Exception: pass
@@ -361,7 +362,7 @@ def state_reader(m: mavutil.mavfile, S: Shared):
 def ctl_worker(m: mavutil.mavfile, S: Shared):
     # ----- Build path & controllers from DRIVER PARAMETERS -----
     path = CirclePath(LOITER_C, LOITER_R, cw=LOITER_CW)
-    l1_dir = (-1 if LOITER_CW else +1)
+    l1_dir = (+1 if LOITER_CW else -1)   # standard NED: +1 = CW (right bank), -1 = CCW
     l1 = L1Loiter(L1_PERIOD, L1_DAMPING, BANK_LIMIT_DEG, l1_dir)
     pi  = PILoiter(PI_KP, PI_KI, BANK_LIMIT_DEG, l1_dir, Ts, use_centripetal_ff=PI_FF)
     pid = PIDLoiter(PID_KP, PID_KI, PID_KD, BANK_LIMIT_DEG, l1_dir, Ts,
@@ -407,27 +408,18 @@ def ctl_worker(m: mavutil.mavfile, S: Shared):
         S.jitter_ctl = dt - Ts
 
 
-        # --- WIND ESTIMATOR: instantaneous measurement ---
-        # Ground velocity (NE)
-        vgN = st.vN
-        vgE = st.vE
-
-        # Airspeed vector (NE)
-        Va = max(0.1, st.Va)
-        psi = st.psi
-        vaN = Va * math.cos(psi)
-        vaE = Va * math.sin(psi)
-
-        # Instant wind estimate
-        windN_inst = vgN - vaN
-        windE_inst = vgE - vaE
-
-        # LPF (low-pass)
-        wn_est = (1 - alpha_w)*wn_est + alpha_w*windN_inst
-        we_est = (1 - alpha_w)*we_est + alpha_w*windE_inst
-
-        # Final wind_NE (dipakai MPC)
-        wind_NE = (wn_est, we_est)
+        # --- WIND ESTIMATOR: v_wind = v_ground - v_air (using true heading st.yaw) ---
+        use_wind_now = USE_WIND_FEED and (st.Va > 0.5)
+        if use_wind_now:
+            vaN = st.Va * math.cos(st.yaw)
+            vaE = st.Va * math.sin(st.yaw)
+            windN_inst = st.vN - vaN
+            windE_inst = st.vE - vaE
+            wn_est = (1.0 - alpha_w) * wn_est + alpha_w * windN_inst
+            we_est = (1.0 - alpha_w) * we_est + alpha_w * windE_inst
+            wind_NE = (wn_est, we_est)
+        else:
+            wind_NE = (0.0, 0.0)
 
         if (time.monotonic()-st.ts) > STALE_TIMEOUT: continue
 
@@ -441,33 +433,35 @@ def ctl_worker(m: mavutil.mavfile, S: Shared):
         # --- ORBIT METRICS lebih dulu (untuk FF & logging) ---
         rho, rerr, _, echi = orbit_metrics(st.N, st.E, st.psi, path.C, path.R, ccw=(not path.cw))
 
-        # --- soft floor untuk radial error (hindari rerr = 0) ---
-        RERR_MIN = 0.5  # meter (atur sesuai kebutuhan)
-        rerr_eff = math.sqrt(rerr*rerr + RERR_MIN*RERR_MIN)
+        # Signed radial error (>0 outside, <0 inside) for feedforward bias
+        e_r_signed = rho - path.R
 
         S.rho = rho; S.rerr = rerr; S.echi_deg = math.degrees(echi)
 
         # --- WARM-START untuk MPC: campur u_prev dengan feedforward bank orbit ---
         if FF_ENABLE:
-            mu_ff, new_sign = mu_ff_circle(Vg, path.R, ccw=(not path.cw), rerr=rerr_eff, echi=echi, prev_sign=S.mu_ff_sign)
+            mu_ff, new_sign = mu_ff_circle(Vg, path.R, ccw=(not path.cw), rerr=e_r_signed, echi=echi, prev_sign=S.mu_ff_sign)
             mu_ff = float(np.clip(mu_ff, -math.radians(MAX_BANK_DEG), math.radians(MAX_BANK_DEG)))
             S.mu_ff_sign = new_sign
             u_prev_warm = (1.0 - FF_ALPHA)*u_prev + FF_ALPHA*mu_ff
         else:
             u_prev_warm = u_prev
 
-        # --- L1 & MPC commands (L1 biasa; MPC pakai u_prev_warm) ---
-        # State vector: [n, e, chi, mu, p, V, thr]
-        # p (roll rate) is unavailable from MAVLink in this setup → set to 0.0
-        xL1 = np.array([st.N, st.E, st.psi, u_prev, 0.0, Vg, 0.5], float)
-        uL1 = l1.command(xL1, path, Va_for_ctrl=Vg, wind=wind_NE)
+        # --- L1, PI, PID commands ---
+        # Pass measured groundspeed (Vg) + ground course (st.psi) with wind=(0,0)
+        # so radial_kinematics recovers exact v_g without double-counting wind.
+        xL1 = np.array([st.N, st.E, st.psi, st.roll, st.rollspeed, Vg, st.throttle], float)
+        uL1 = l1.command(xL1, path, Va_for_ctrl=Vg, wind=(0.0, 0.0))
 
         # PI / PID share the L1 7-state vector. Computed every loop (like uL1/uMPC)
         # so they are always logged; only the selected one is sent to the FC.
-        uPI  = pi.command(xL1, path, Va_for_ctrl=Vg, wind=wind_NE)
-        uPID = pid.command(xL1, path, Va_for_ctrl=Vg, wind=wind_NE)
+        uPI  = pi.command(xL1, path, Va_for_ctrl=Vg, wind=(0.0, 0.0))
+        uPID = pid.command(xL1, path, Va_for_ctrl=Vg, wind=(0.0, 0.0))
 
-        xM  = np.array([st.N, st.E, st.psi, u_prev], float)  # state tetap u_prev
+        # MPC internal model uses airspeed heading (psi_air) + wind_NE and bank lag,
+        # so feed st.yaw (when wind feed is active) and actual measured bank st.roll.
+        psi_mpc = st.yaw if use_wind_now else st.psi
+        xM  = np.array([st.N, st.E, psi_mpc, st.roll], float)
         try:
             uMPC, info = mpc.step(
                 xM, wind_NE, u_prev_warm,

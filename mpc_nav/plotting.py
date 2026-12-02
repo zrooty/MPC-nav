@@ -1,4 +1,4 @@
-"""Static plots and animation for L1 vs MPC comparison."""
+"""Static plots and animation for L1 vs MPC comparison (NED map: East-X, North-Y)."""
 from __future__ import annotations
 from typing import Any, Dict
 import numpy as np
@@ -20,22 +20,22 @@ def make_static_plots(path, L1log: Dict[str, np.ndarray], MPClog: Dict[str, np.n
     et_L1, et_M, et_PID, t_arr = (aux["et_L1"], aux["et_MPC"],
                                     aux["et_PID"], aux["t"])
 
-    # --- Trajectory with wind annotation
+    # --- Trajectory with wind annotation (standard NED map: X = East, Y = North)
     fig, ax = plt.subplots(figsize=(6, 6))
     al = np.linspace(0, 2 * np.pi, 400)
-    ax.plot(path.C[0] + path.R * np.cos(al),
-            path.C[1] + path.R * np.sin(al),
+    ax.plot(path.C[1] + path.R * np.sin(al),
+            path.C[0] + path.R * np.cos(al),
             "--", lw=1.3, color="tab:gray", alpha=config.alpha_circle,
             label=f"Circle ref ({'CW' if path.cw else 'CCW'})")
 
     all_n = np.concatenate([MPClog["n"], L1log["n"], PIDlog["n"]])
     all_e = np.concatenate([MPClog["e"], L1log["e"], PIDlog["e"]])
-    nxmin, nxmax = float(np.min(all_n)), float(np.max(all_n))
     exmin, exmax = float(np.min(all_e)), float(np.max(all_e))
-    pad_n = 0.1 * (nxmax - nxmin + 1e-6)
+    nxmin, nxmax = float(np.min(all_n)), float(np.max(all_n))
     pad_e = 0.1 * (exmax - exmin + 1e-6)
-    arrow_n = nxmin + pad_n
-    arrow_e = exmax - pad_e
+    pad_n = 0.1 * (nxmax - nxmin + 1e-6)
+    arrow_e = exmin + pad_e
+    arrow_n = nxmax - pad_n
 
     t_samp = np.linspace(0, min(10.0, config.T_end), 30)
     wind_samples = np.array([wind_at(t) for t in t_samp])
@@ -45,7 +45,7 @@ def make_static_plots(path, L1log: Dict[str, np.ndarray], MPClog: Dict[str, np.n
     gs_hist = np.hypot(MPClog["V"] * np.cos(MPClog["chi"]) + wn_hist,
                        MPClog["V"] * np.sin(MPClog["chi"]) + we_hist)
 
-    ax.quiver(arrow_n, arrow_e, w_mean[0], w_mean[1],
+    ax.quiver(arrow_e, arrow_n, w_mean[1], w_mean[0],
               angles="xy", scale_units="xy", scale=1,
               color="tab:blue", alpha=config.alpha_quiver, width=0.005)
     ax.text(0.02, 0.98,
@@ -54,11 +54,11 @@ def make_static_plots(path, L1log: Dict[str, np.ndarray], MPClog: Dict[str, np.n
             f"Wind mode: {wind_mode_str()}",
             transform=ax.transAxes, ha="left", va="top", fontsize=9, color="k")
 
-    ax.plot(MPClog["n"], MPClog["e"], label="MPC", color="tab:orange", alpha=config.alpha_trails)
-    ax.plot(L1log["n"], L1log["e"], label="L1", color="tab:green", alpha=config.alpha_trails)
-    ax.plot(PIDlog["n"], PIDlog["e"], label="PID", color="tab:purple", alpha=config.alpha_trails)
+    ax.plot(MPClog["e"], MPClog["n"], label="MPC", color="tab:orange", alpha=config.alpha_trails)
+    ax.plot(L1log["e"], L1log["n"], label="L1", color="tab:green", alpha=config.alpha_trails)
+    ax.plot(PIDlog["e"], PIDlog["n"], label="PID", color="tab:purple", alpha=config.alpha_trails)
     ax.set_aspect("equal")
-    ax.set_xlabel("North [m]"); ax.set_ylabel("East [m]")
+    ax.set_xlabel("East [m]"); ax.set_ylabel("North [m]")
     ax.grid(True, alpha=0.4)
     leg = ax.legend(loc="upper right"); leg.set_alpha(1.0)
     savefig_here("traj_compare_with_wind.png")
@@ -108,10 +108,12 @@ def _make_aircraft_patch(ax, size: float = 10.0, color: str = "tab:orange", zord
 
 
 def _set_pose_patch(patch, n: float, e: float, chi: float) -> None:
+    """Position aircraft patch on (x=East, y=North) plot for NED heading chi."""
     base = patch._base_shape
-    R = np.array([[np.cos(chi), -np.sin(chi)],
-                  [np.sin(chi),  np.cos(chi)]], dtype=float)
-    verts = base @ R.T + np.array([n, e], dtype=float)
+    ang = (np.pi / 2.0) - chi   # chi=0 (North) -> +y; chi=+pi/2 (East) -> +x
+    R = np.array([[np.cos(ang), -np.sin(ang)],
+                  [np.sin(ang),  np.cos(ang)]], dtype=float)
+    verts = base @ R.T + np.array([e, n], dtype=float)
     patch.set_xy(verts)
 
 
@@ -135,8 +137,8 @@ def animate_loiter(path, MPClog: Dict[str, np.ndarray], L1log: Dict[str, np.ndar
 
     fig, ax = plt.subplots(figsize=(6, 6))
     al = np.linspace(0, 2 * np.pi, 400)
-    ax.plot(path.C[0] + path.R * np.cos(al),
-            path.C[1] + path.R * np.sin(al),
+    ax.plot(path.C[1] + path.R * np.sin(al),
+            path.C[0] + path.R * np.cos(al),
             "--", lw=1.3,
             label="Circle ref ({})".format("CW" if path.cw else "CCW"),
             color="tab:gray", alpha=config.alpha_circle)
@@ -157,23 +159,23 @@ def animate_loiter(path, MPClog: Dict[str, np.ndarray], L1log: Dict[str, np.ndar
     all_e = np.concatenate([MPClog["e"], L1log["e"], PIDlog["e"]])
     pad = 0.2 * max(path.R, np.std(all_n) + np.std(all_e))
     ax.set_aspect("equal", adjustable="box")
-    ax.set_xlim(float(np.min(all_n)) - pad, float(np.max(all_n)) + pad)
-    ax.set_ylim(float(np.min(all_e)) - pad, float(np.max(all_e)) + pad)
-    ax.set_xlabel("North [m]"); ax.set_ylabel("East [m]")
+    ax.set_xlim(float(np.min(all_e)) - pad, float(np.max(all_e)) + pad)
+    ax.set_ylim(float(np.min(all_n)) - pad, float(np.max(all_n)) + pad)
+    ax.set_xlabel("East [m]"); ax.set_ylabel("North [m]")
     ax.grid(True, alpha=0.4)
     ax.legend(loc="upper right")
 
     # Dynamic wind indicator (arrow + text)
-    nxmin, nxmax = ax.get_xlim()
-    exmin, exmax = ax.get_ylim()
-    arrow_n = nxmin + 0.10 * (nxmax - nxmin)
-    arrow_e = exmax - 0.10 * (exmax - exmin)
+    exmin, exmax = ax.get_xlim()
+    nxmin, nxmax = ax.get_ylim()
+    arrow_e = exmin + 0.10 * (exmax - exmin)
+    arrow_n = nxmax - 0.10 * (nxmax - nxmin)
     wn0, we0 = wind_at(0.0, state=(n_nm[0], e_nm[0], chi_nm[0], mu_nm[0]))
     vg0_n = V_nm[0] * np.cos(chi_nm[0]) + wn0
     vg0_e = V_nm[0] * np.sin(chi_nm[0]) + we0
     gs0 = float(np.hypot(vg0_n, vg0_e))
 
-    wind_arrow = ax.quiver(arrow_n, arrow_e, wn0, we0,
+    wind_arrow = ax.quiver(arrow_e, arrow_n, we0, wn0,
                            angles="xy", scale_units="xy", scale=1,
                            color="tab:blue", alpha=config.alpha_quiver, width=0.006,
                            zorder=7, animated=True)
@@ -199,9 +201,9 @@ def animate_loiter(path, MPClog: Dict[str, np.ndarray], L1log: Dict[str, np.ndar
 
     def update(i):
         nonlocal wind_arrow
-        trail_nm.set_data(n_nm[:i + 1], e_nm[:i + 1])
-        trail_l1.set_data(n_l1[:i + 1], e_l1[:i + 1])
-        trail_pd.set_data(n_pd[:i + 1], e_pd[:i + 1])
+        trail_nm.set_data(e_nm[:i + 1], n_nm[:i + 1])
+        trail_l1.set_data(e_l1[:i + 1], n_l1[:i + 1])
+        trail_pd.set_data(e_pd[:i + 1], n_pd[:i + 1])
         if config.show_planes:
             _set_pose_patch(plane_nm, n_nm[i], e_nm[i], chi_nm[i])
             _set_pose_patch(plane_l1, n_l1[i], e_l1[i], chi_l1[i])
@@ -209,13 +211,13 @@ def animate_loiter(path, MPClog: Dict[str, np.ndarray], L1log: Dict[str, np.ndar
         t_i = float(idx[i]) * Ts
         wn, we = wind_at(t_i, state=(n_nm[i], e_nm[i], chi_nm[i], mu_nm[i]))
         try:
-            wind_arrow.set_UVC(wn, we)
+            wind_arrow.set_UVC(we, wn)
         except Exception:
             try:
                 wind_arrow.remove()
             except Exception:
                 pass
-            wind_arrow = ax.quiver(arrow_n, arrow_e, wn, we,
+            wind_arrow = ax.quiver(arrow_e, arrow_n, we, wn,
                                    angles="xy", scale_units="xy", scale=1,
                                    color="tab:blue", alpha=config.alpha_quiver,
                                    width=0.006, zorder=7, animated=True)

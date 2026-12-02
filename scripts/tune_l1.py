@@ -31,7 +31,7 @@ def _settle(e: np.ndarray, tol: float = 5.0) -> float:
 def run_l1(period: float, damping: float) -> dict:
     """Simulate L1-only and return a metric dict."""
     path = CirclePath(config.circle_C, config.circle_R, cw=config.cw)
-    l1_dir = -1 if config.cw else +1
+    l1_dir = +1 if config.cw else -1
     l1 = L1Loiter(period, damping, config.bank_limit_deg, l1_dir)
     lqr = LateralLQR()
 

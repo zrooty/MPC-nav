@@ -2,10 +2,15 @@
 
 Two models are supported:
 
-* When a ``LateralLQR`` is supplied: 5-state x = [n, e, chi, mu, p] with
+* When a ``LateralLQR`` is supplied: 5-state x = [n, e, psi, mu, p] with
   ZOH discretisation that includes the closed-loop roll dynamics.
-* Otherwise: 4-state x = [n, e, chi, mu] with explicit Euler (kept for
+* Otherwise: 4-state x = [n, e, psi, mu] with explicit Euler (kept for
   backward compatibility).
+
+Uses standard NED angles (0 = North, +pi/2 = East, increasing CW; positive
+bank = right turn = CW). State index 2 is airspeed heading ``psi``; the
+output error ``e_chi`` tracks the desired circle tangent against the
+wind-compensated ground course ``chi_g = atan2(Va*sin(psi)+we, Va*cos(psi)+wn)``.
 """
 from __future__ import annotations
 import math
@@ -65,14 +70,17 @@ class LTVMPC_OSQP:
             K_p_ail = lateral_lqr.K[0, 1] * lateral_lqr._aileron_scale
             # Closed-loop LQR roll dynamics:
             #   p_dot = -K_phi_cl*(mu - u) + a_eff_cl * p
-            self._K_phi_cl = b_p_roll * K_phi_ail              # ≈ 178.9
-            self._a_eff_cl = a_p_roll - b_p_roll * K_p_ail     # ≈ -48.8
+            self._K_phi_cl = b_p_roll * K_phi_ail
+            self._a_eff_cl = a_p_roll - b_p_roll * K_p_ail
             self.nx = 5
-            # Pick RK4 substep so |λ_fast*dt| ≤ 1.5 (well inside the |λ*dt|≤2.79 stability bound)
+            # Pick RK4 substep so |lam_fast*dt| <= 1.5 (well inside the |lam*dt|<=2.79 stability bound)
             disc = self._a_eff_cl ** 2 - 4.0 * self._K_phi_cl
-            lam_fast = (self._a_eff_cl - math.sqrt(max(0.0, disc))) / 2.0
-            self._rk4_sub = max(1, math.ceil(abs(lam_fast) * self.Ts / 1.5))
-            print(f"[LTVMPC] 5-state model: lam_fast={lam_fast:.1f} rad/s -> rk4_sub={self._rk4_sub}")
+            if disc >= 0.0:
+                lam_fast_mag = abs((self._a_eff_cl - math.sqrt(disc)) / 2.0)
+            else:
+                lam_fast_mag = math.hypot(self._a_eff_cl / 2.0, math.sqrt(-disc) / 2.0)
+            self._rk4_sub = max(1, math.ceil(lam_fast_mag * self.Ts / 1.5))
+            print(f"[LTVMPC] 5-state model: |lam_fast|={lam_fast_mag:.1f} rad/s -> rk4_sub={self._rk4_sub}")
         else:
             self._K_phi_cl = None
             self._a_eff_cl = None
@@ -161,17 +169,35 @@ class LTVMPC_OSQP:
         return np.eye(nx) + self.Ts * Jc, self.Ts * Bc
 
     # ------------------------------------------------------------------
-    # Output mapping y = [e_t, e_chi, mu] and steady-state bank
+    # Output mapping y = [e_t, e_chi, mu - mu_ss] and steady-state bank
     # ------------------------------------------------------------------
-    def _et_echi_and_C(self, x: np.ndarray) -> Tuple[float, float, np.ndarray, np.ndarray]:
-        n, e, chi, mu = x[0], x[1], x[2], x[3]
+    def _et_echi_and_C(self, x: np.ndarray,
+                       wind: Tuple[float, float] = (0.0, 0.0)
+                       ) -> Tuple[float, float, np.ndarray, np.ndarray]:
+        """Linearise output y = [e_t, e_chi, mu - mu_ss] around ``x``.
+
+        Uses standard NED tangent direction (CW: alpha + pi/2, CCW: alpha - pi/2)
+        and wind-compensated ground course chi_g = atan2(Va*sin(psi)+we, Va*cos(psi)+wn)
+        so the heading cost allows the exact crosswind crab angle.
+        """
+        n, e, psi, mu = x[0], x[1], x[2], x[3]
         Cc = np.asarray(self.path.C)
         rvec = np.array([n, e]) - Cc
         r = float(np.linalg.norm(rvec)) + 1e-9
         et0 = r - self.path.R
         alpha = math.atan2(rvec[1], rvec[0])
-        chi_d = alpha - (math.pi / 2) if self.path.cw else alpha + (math.pi / 2)
-        echi0 = wrap(chi_d - chi)
+        chi_d = alpha + (math.pi / 2) if self.path.cw else alpha - (math.pi / 2)
+
+        Va = self.Va_model
+        van = Va * math.cos(psi)
+        vae = Va * math.sin(psi)
+        vgn = van + wind[0]
+        vge = vae + wind[1]
+        chi_g = math.atan2(vge, vgn)
+        echi0 = wrap(chi_d - chi_g)
+
+        Vg2 = max(1.0, vgn * vgn + vge * vge)
+        dchig_dpsi = (vgn * van + vge * vae) / Vg2
 
         rhat = rvec / r
         dalpha = np.array([-np.sin(alpha) / r, np.cos(alpha) / r])
@@ -180,14 +206,17 @@ class LTVMPC_OSQP:
         det[0:2] = rhat
         dechi = np.zeros(nx)
         dechi[0:2] = dalpha
-        dechi[2] = -1.0
+        dechi[2] = -dchig_dpsi
         dmu = np.zeros(nx)
         dmu[3] = 1.0
         C = np.vstack([det, dechi, dmu]).astype(float)   # 3 × nx
-        y0 = np.array([et0, echi0, mu], dtype=float)
+
+        mu_ss = self._mu_ss(x, wind)
+        y0 = np.array([et0, echi0, mu - mu_ss], dtype=float)
         return et0, echi0, C, y0
 
     def _mu_ss(self, x: np.ndarray, wind: Tuple[float, float]) -> float:
+        """Steady-state centripetal bank angle (NED: +CW right, -CCW left)."""
         Va = self.Va_model
         if self.use_groundspeed_mu_ss:
             vg = np.array([Va * np.cos(x[2]) + wind[0], Va * np.sin(x[2]) + wind[1]])
@@ -195,11 +224,43 @@ class LTVMPC_OSQP:
             mu_ss_mag = math.atan2(Vg * Vg, _G * self.path.R)
         else:
             mu_ss_mag = math.atan2(Va * Va, _G * self.path.R)
-        return (-mu_ss_mag) if self.path.cw else (+mu_ss_mag)
+        return (+mu_ss_mag) if self.path.cw else (-mu_ss_mag)
 
     # ------------------------------------------------------------------
     # OSQP sparsity helpers
     # ------------------------------------------------------------------
+    def _build_P_template(self) -> sp.csc_matrix:
+        """Build the exact static upper-triangular sparsity pattern of P.
+
+        Never depends on runtime numerical values (avoids permanently dropping
+        off-diagonal (n, e) entries when step 0 happens to be axis-aligned).
+        """
+        N, nx, nu = self.N, self.nx, self.nu
+        nzx = (N + 1) * nx
+        nz = nzx + N * nu
+
+        rows, cols = [], []
+        # State blocks: C only touches indices 0..3 (n, e, psi, mu)
+        active_x = min(4, nx)
+        for k in range(N + 1):
+            base = k * nx
+            for i in range(active_x):
+                for j in range(i, active_x):
+                    rows.append(base + i)
+                    cols.append(base + j)
+
+        # Control block: diagonal + superdiagonal (from w_u and w_du)
+        for k in range(N):
+            c = nzx + k * nu
+            if k > 0:
+                rows.append(nzx + (k - 1) * nu)
+                cols.append(c)
+            rows.append(c)
+            cols.append(c)
+
+        data = np.ones(len(rows), dtype=float)
+        return sp.csc_matrix((data, (rows, cols)), shape=(nz, nz))
+
     @staticmethod
     def _gather_data_from_dense(M_full: np.ndarray, template_csc: sp.csc_matrix) -> np.ndarray:
         """Pick entries of ``M_full`` at the nonzero positions of ``template_csc``."""
@@ -219,20 +280,20 @@ class LTVMPC_OSQP:
              u_prev: float, V_meas: float | None = None) -> Tuple[float, Dict[str, Any]]:
         self._update_va_model(V_meas)
 
-        N, nx, nu = self.N, self.nx, self.nu
+        N = self.N
         x_nom, u_nom_seq = self._build_nominal(x_cur, u_prev, wind)
 
-        # Linearisation around the nominal trajectory
+        # Linearisation around the nominal trajectory (x_nom, u_nom_seq)
         Aks, Bks = [], []
         for k in range(N):
             A_k, B_k = self._AB_discrete(x_nom[k, :])
             Aks.append(A_k)
             Bks.append(B_k)
 
-        P_num, q = self._build_cost(x_nom, u_prev, wind)
-        A_full, l_vec, u_vec = self._build_constraints(x_nom, u_prev, Aks, Bks)
+        P_num, q = self._build_cost(x_nom, u_nom_seq, u_prev, wind)
+        A_full, l_vec, u_vec = self._build_constraints(x_nom, u_nom_seq, u_prev, Aks, Bks)
 
-        u_cmd, info = self._solve_qp(P_num, q, A_full, l_vec, u_vec, u_prev)
+        u_cmd, info = self._solve_qp(P_num, q, A_full, l_vec, u_vec, u_nom_seq, u_prev)
         return u_cmd, info
 
     # ----- step() helpers --------------------------------------------
@@ -245,11 +306,14 @@ class LTVMPC_OSQP:
 
     def _build_nominal(self, x_cur: np.ndarray, u_prev: float,
                        wind: Tuple[float, float]) -> Tuple[np.ndarray, np.ndarray]:
-        """Nominal x-trajectory used for linearisation.
+        """Nominal (x_nom, u_nom_seq) trajectory used for linearisation.
 
-        Reuse the previous optimal u-sequence (shifted) only when the last
-        solution was well inside the bank envelope — during aggressive
-        capture an extremal linearisation point can destabilise the QP.
+        Reuse the previous optimal u-sequence (shifted) when the last solution
+        was well inside the bank envelope. Otherwise, during large heading
+        misalignment / capture (|e_chi| > 45 deg), seed a slew-limited nominal
+        rollout that curves into the requested CW/CCW tangent homotopy class
+        so the linearised QP cannot get trapped on the wrong-way side of the
+        circle centre singularity.
         """
         N, nx = self.N, self.nx
         x_nom = np.zeros((N + 1, nx))
@@ -258,16 +322,42 @@ class LTVMPC_OSQP:
         use_shifted = (self._u_opt_seq is not None
                        and len(self._u_opt_seq) == N
                        and np.max(np.abs(self._u_opt_seq)) < 0.7 * self.mu_max)
-        u_nom_seq = (np.append(self._u_opt_seq[1:], self._u_opt_seq[-1])
-                     if use_shifted else np.full(N, u_prev))
+        if use_shifted:
+            u_nom_seq = np.append(self._u_opt_seq[1:], self._u_opt_seq[-1])
+            for k in range(N):
+                x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_nom_seq[k], wind)
+            return x_nom, u_nom_seq
 
+        _, echi0, _, _ = self._et_echi_and_C(x_cur, wind)
+        if abs(echi0) > math.radians(45.0):
+            u_nom_seq = np.empty(N, dtype=float)
+            u_k_prev = float(np.clip(u_prev, -self.mu_max, self.mu_max))
+            u_lim = 0.85 * self.mu_max
+            for k in range(N):
+                _, echi_k, _, _ = self._et_echi_and_C(x_nom[k, :], wind)
+                mu_ss_k = self._mu_ss(x_nom[k, :], wind)
+                u_des = float(np.clip(mu_ss_k + echi_k, -u_lim, u_lim))
+                du = float(np.clip(u_des - u_k_prev, -self.du_max, self.du_max))
+                u_k = float(np.clip(u_k_prev + du, -self.mu_max, self.mu_max))
+                u_nom_seq[k] = u_k
+                x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_k, wind)
+                u_k_prev = u_k
+            return x_nom, u_nom_seq
+
+        u_nom_seq = np.full(N, u_prev, dtype=float)
         for k in range(N):
             x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_nom_seq[k], wind)
         return x_nom, u_nom_seq
 
-    def _build_cost(self, x_nom: np.ndarray, u_prev: float,
-                    wind: Tuple[float, float]) -> Tuple[np.ndarray, np.ndarray]:
-        """Build upper-triangular P (×2 for OSQP convention) and linear term q."""
+    def _build_cost(self, x_nom: np.ndarray, u_nom_seq: np.ndarray,
+                    u_prev: float, wind: Tuple[float, float]) -> Tuple[np.ndarray, np.ndarray]:
+        """Build upper-triangular P (×2 for OSQP convention) and linear term q.
+
+        Decision variables are perturbations:
+            dx_k = x_k - x_nom[k],   du_k = u_k - u_nom_seq[k].
+        Bank and control-effort penalties are centred on mu_ss so steady-state
+        circular orbit incurs zero bias.
+        """
         N, nx, nu = self.N, self.nx, self.nu
         Wst = np.diag([self.W.w_et, self.W.w_echi, self.W.w_mu])
         WT = np.diag([self.W.w_et_T, self.W.w_echi_T, 0.0])
@@ -281,16 +371,28 @@ class LTVMPC_OSQP:
         def sx(k): return slice(k * nx, (k + 1) * nx)
         def su(k): return slice(nzx + k * nu, nzx + (k + 1) * nu)
 
-        # Stage costs: state tracking + control magnitude
+        # Stage costs: state tracking (e_t, e_chi, mu - mu_ss) + control deviation (u - mu_ss).
+        # Unwrap e_chi continuously along the horizon so a nominal rollout passing
+        # near the circle centre cannot jump across ±pi and invert the turn direction.
+        echi_prev = None
         for k in range(N):
-            _, _, Ck, y0k = self._et_echi_and_C(x_nom[k, :])
+            _, echi0, Ck, y0k = self._et_echi_and_C(x_nom[k, :], wind)
+            if echi_prev is None:
+                echi_unw = echi0
+            else:
+                echi_unw = echi_prev + wrap(echi0 - echi_prev)
+            echi_prev = echi_unw
+            y0k[1] = echi_unw
             Q[sx(k), sx(k)] += Ck.T @ Wst @ Ck
             q[sx(k)] += 2.0 * (Ck.T @ Wst @ y0k)
+            mu_ss_k = self._mu_ss(x_nom[k, :], wind)
             Q[su(k), su(k)] += self.W.w_u * np.eye(nu)
-            q[su(k)] += 2.0 * self.W.w_u * u_prev
+            q[su(k)] += 2.0 * self.W.w_u * (u_nom_seq[k] - mu_ss_k)
 
-        # Terminal output cost
-        _, _, CT, y0T = self._et_echi_and_C(x_nom[N, :])
+        # Terminal output cost (continue unwrapped e_chi)
+        _, echi0_T, CT, y0T = self._et_echi_and_C(x_nom[N, :], wind)
+        if echi_prev is not None:
+            y0T[1] = echi_prev + wrap(echi0_T - echi_prev)
         Q[sx(N), sx(N)] += CT.T @ WT @ CT
         q[sx(N)] += 2.0 * (CT.T @ WT @ y0T)
 
@@ -301,36 +403,43 @@ class LTVMPC_OSQP:
         Q[sx(N), sx(N)] += self.w_mu_Term * (E_mu.T @ E_mu)
         q[sx(N)] += (2.0 * self.w_mu_Term * E_mu.T * (mu_nom_N - mu_ss)).ravel()
 
-        # Δu penalty (tri-diagonal on u-block), optionally Va-scaled
+        # Δu penalty: (u_0 - u_prev)^2 + sum_{k=1}^{N-1} (u_k - u_{k-1})^2
+        # with u_k = u_nom_seq[k] + du_k.
         w_du_eff = self.w_du * ((self.Va_model / self.Va_nominal) ** 2
                                 if self.use_w_du_scaling else 1.0)
         if w_du_eff > 0.0 and N > 0:
             I_nu = np.eye(nu)
             for k in range(N):
                 Q[su(k), su(k)] += w_du_eff * I_nu
-                if k > 0:
+                if k == 0:
+                    d0 = u_nom_seq[0] - u_prev
+                    q[su(0)] += 2.0 * w_du_eff * d0
+                else:
+                    dk = u_nom_seq[k] - u_nom_seq[k - 1]
                     Q[su(k - 1), su(k - 1)] += w_du_eff * I_nu
                     Q[su(k), su(k - 1)] -= w_du_eff * I_nu
                     Q[su(k - 1), su(k)] -= w_du_eff * I_nu
+                    q[su(k)] += 2.0 * w_du_eff * dk
+                    q[su(k - 1)] -= 2.0 * w_du_eff * dk
 
         P_full = (Q + Q.T) * 0.5
         P_full = 2.0 * P_full              # OSQP uses 0.5 z^T P z + q^T z
         P_num = np.triu(P_full)
         return P_num, q
 
-    def _build_constraints(self, x_nom: np.ndarray, u_prev: float,
-                           Aks, Bks) -> Tuple[sp.csc_matrix, np.ndarray, np.ndarray]:
+    def _build_constraints(self, x_nom: np.ndarray, u_nom_seq: np.ndarray,
+                           u_prev: float, Aks, Bks) -> Tuple[sp.csc_matrix, np.ndarray, np.ndarray]:
         N, nx, nu = self.N, self.nx, self.nu
         nzx = (N + 1) * nx
         nz  = nzx + N * nu
 
-        # Constraint row counts: initial + dynamics + bank_limits + input_limits + slew
-        n_rows = nx + N * nx + (N + 1) + N + N
+        # Constraint row counts: initial + dynamics + bank_limits(k=1..N) + input_limits + slew
+        n_rows = nx + N * nx + N + N + N
         l_vec  = np.empty(n_rows)
         u_vec  = np.empty(n_rows)
 
         # Pre-allocate COO arrays (upper bound on nnz)
-        max_nnz = nx + N * (nx + nx * nx + nx) + (N + 1) + N + (1 + (N - 1) * 2)
+        max_nnz = nx + N * (nx + nx * nx + nx) + N + N + (1 + max(0, N - 1) * 2)
         ri = np.empty(max_nnz, dtype=np.int32)
         ci = np.empty(max_nnz, dtype=np.int32)
         vd = np.empty(max_nnz, dtype=float)
@@ -357,7 +466,7 @@ class LTVMPC_OSQP:
             vd[ptr:ptr+nx] = 1.0
             ptr += nx
 
-        # -Ak blocks: nx*nx entries per step (full; Ak is always dense for this model)
+        # -Ak blocks: nx*nx entries per step (full; keeps sparsity pattern static)
         row_base = r + np.repeat(np.arange(N) * nx, nx * nx) + np.tile(np.arange(nx).repeat(nx), N)
         col_base = np.tile(np.arange(nx * nx) % nx, N) + np.repeat(np.arange(N) * nx, nx * nx)
         n_Ak = N * nx * nx
@@ -377,47 +486,57 @@ class LTVMPC_OSQP:
         l_vec[r:r+N*nx] = 0.0; u_vec[r:r+N*nx] = 0.0
         r += N * nx
 
-        # --- Bank limits: E_mu δx_k ---
+        # --- Bank limits (k=1..N; k=0 is fixed by dx_0=0). Small 2-deg margin
+        # above input limit avoids dual degeneracy (LICQ failure) when u saturates
+        # at ±mu_max and the critically damped roll loop settles at ±mu_max. ---
         mu_col = 3
-        for k in range(N + 1):
+        mu_state_lim = self.mu_max + math.radians(2.0)
+        for k in range(1, N + 1):
             ri[ptr] = r; ci[ptr] = k * nx + mu_col; vd[ptr] = 1.0; ptr += 1
-            l_vec[r] = -self.mu_max - x_nom[k, 3]
-            u_vec[r] =  self.mu_max - x_nom[k, 3]
+            l_vec[r] = -mu_state_lim - x_nom[k, 3]
+            u_vec[r] =  mu_state_lim - x_nom[k, 3]
             r += 1
 
-        # --- Input limits: δu_k ---
+        # --- Input limits: -mu_max <= u_nom_seq[k] + δu_k <= mu_max ---
         for k in range(N):
             ri[ptr] = r; ci[ptr] = nzx + k * nu; vd[ptr] = 1.0; ptr += 1
-            l_vec[r] = -self.mu_max - u_prev
-            u_vec[r] =  self.mu_max - u_prev
+            l_vec[r] = -self.mu_max - u_nom_seq[k]
+            u_vec[r] =  self.mu_max - u_nom_seq[k]
             r += 1
 
-        # --- Slew ---
-        ri[ptr] = r; ci[ptr] = nzx; vd[ptr] = 1.0; ptr += 1
-        l_vec[r] = -self.du_max; u_vec[r] = self.du_max
-        r += 1
-        for k in range(1, N):
-            ri[ptr] = r; ci[ptr] = nzx + k * nu;       vd[ptr] =  1.0; ptr += 1
-            ri[ptr] = r; ci[ptr] = nzx + (k-1) * nu;   vd[ptr] = -1.0; ptr += 1
-            l_vec[r] = -self.du_max; u_vec[r] = self.du_max
+        # --- Slew: -du_max <= (u_k - u_{k-1}) <= du_max (u_{-1} = u_prev) ---
+        if N > 0:
+            d0 = u_nom_seq[0] - u_prev
+            ri[ptr] = r; ci[ptr] = nzx; vd[ptr] = 1.0; ptr += 1
+            l_vec[r] = -self.du_max - d0
+            u_vec[r] =  self.du_max - d0
             r += 1
+            for k in range(1, N):
+                dk = u_nom_seq[k] - u_nom_seq[k - 1]
+                ri[ptr] = r; ci[ptr] = nzx + k * nu;       vd[ptr] =  1.0; ptr += 1
+                ri[ptr] = r; ci[ptr] = nzx + (k-1) * nu;   vd[ptr] = -1.0; ptr += 1
+                l_vec[r] = -self.du_max - dk
+                u_vec[r] =  self.du_max - dk
+                r += 1
 
         A_full = sp.csc_matrix((vd[:ptr], (ri[:ptr], ci[:ptr])), shape=(n_rows, nz))
         return A_full, l_vec, u_vec
 
     def _solve_qp(self, P_num: np.ndarray, q: np.ndarray,
                   A_full: sp.csc_matrix, l_vec: np.ndarray, u_vec: np.ndarray,
-                  u_prev: float) -> Tuple[float, Dict[str, Any]]:
+                  u_nom_seq: np.ndarray, u_prev: float) -> Tuple[float, Dict[str, Any]]:
         N, nx = self.N, self.nx
 
-        # Reset solver if the A-pattern changed (e.g. sin(chi)→0 at chi≈0/π)
-        if self._prob is not None and len(A_full.data) != len(self._A.data):
+        # Reset solver if the A sparsity pattern actually changed
+        if self._prob is not None and (
+            A_full.nnz != self._A.nnz
+            or not np.array_equal(A_full.indices, self._A.indices)
+            or not np.array_equal(A_full.indptr, self._A.indptr)
+        ):
             self._prob = None
 
         if self._prob is None:
-            # Template: nonzero pattern of the current upper-triangular P
-            mask = (np.abs(P_num) > 1e-12).astype(float)
-            self._P_tpl = sp.csc_matrix(mask)
+            self._P_tpl = self._build_P_template()
             P_data = self._gather_data_from_dense(P_num, self._P_tpl)
             self._P = self._P_tpl.copy()
             self._P.data[:] = P_data
@@ -434,7 +553,7 @@ class LTVMPC_OSQP:
         else:
             P_data = self._gather_data_from_dense(P_num, self._P_tpl)
             self._P.data[:] = P_data
-            self._A.data[:] = A_full.data           # assumes structure unchanged
+            self._A.data[:] = A_full.data
             self._prob.update(Px=self._P.data, q=q, Ax=self._A.data, l=l_vec, u=u_vec)
             self._try_warm_start()
 
@@ -447,7 +566,7 @@ class LTVMPC_OSQP:
         }
 
         if res.info.status_val not in (1, 2):
-            # Infeasible / failed → hold previous u
+            # Infeasible / failed -> hold previous u
             info["fallback"] = True
             return float(u_prev), info
 
@@ -458,9 +577,9 @@ class LTVMPC_OSQP:
             self._y_prev = None
 
         z = res.x
-        self._u_opt_seq = np.array([u_prev + float(z[(N + 1) * nx + k]) for k in range(N)])
-        du0 = z[(N + 1) * nx + 0] if N > 0 else 0.0
-        u_cmd = float(np.clip(u_prev + du0, -self.mu_max, self.mu_max))
+        self._u_opt_seq = np.array([u_nom_seq[k] + float(z[(N + 1) * nx + k]) for k in range(N)])
+        du0 = float(z[(N + 1) * nx + 0]) if N > 0 else 0.0
+        u_cmd = float(np.clip(u_nom_seq[0] + du0, -self.mu_max, self.mu_max))
         return u_cmd, info
 
     def _try_warm_start(self) -> None:

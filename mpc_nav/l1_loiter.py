@@ -1,7 +1,7 @@
-"""L1 loiter controller.
+"""L1 loiter controller (standard NED / ArduPilot sign convention).
 
-``dir = -1`` → CW (right / negative bank);
-``dir = +1`` → CCW (left  / positive bank).
+``dir = +1`` -> CW  (right / positive bank);
+``dir = -1`` -> CCW (left  / negative bank).
 """
 from __future__ import annotations
 import math

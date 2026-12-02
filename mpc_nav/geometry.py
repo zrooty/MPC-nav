@@ -52,15 +52,19 @@ class CirclePath:
 
 
 def make_start_state(pos, heading_type, bank0, Va_init, thr_init) -> np.ndarray:
-    """Build the 7-state initial vector [n, e, chi, mu, p, V, thr]."""
+    """Build the 7-state initial vector [n, e, chi, mu, p, V, thr].
+
+    Uses standard NED heading convention matching dynamics.py:
+    chi = 0 is North (n_dot = V), chi = +pi/2 is East (e_dot = V).
+    """
     n0, e0 = pos
     if isinstance(heading_type, (int, float)):
         chi0 = float(heading_type)
     elif heading_type == "to_center":
         chi0 = math.atan2(config.circle_C[1] - e0, config.circle_C[0] - n0)
-    elif heading_type == "east":
-        chi0 = 0.0
     elif heading_type == "north":
+        chi0 = 0.0
+    elif heading_type == "east":
         chi0 = math.pi / 2.0
     else:
         raise ValueError("Unknown start_heading_type")
@@ -74,11 +78,15 @@ def crosstrack_series(path: CirclePath, n_series, e_series) -> np.ndarray:
 
 
 def orbit_metrics(n, e, chi, C, R, ccw: bool = True):
-    """Return (rho, |rho-R|, chi_tangent, echi) for a point relative to a circle."""
+    """Return (rho, |rho-R|, chi_tangent, echi) for a point relative to a circle.
+
+    Uses standard NED angles (0 = North, +pi/2 = East, increasing CW):
+    CW (ccw=False) tangent is theta + pi/2; CCW (ccw=True) tangent is theta - pi/2.
+    """
     r = np.array([n, e]) - np.asarray(C, float)
     rho = float(np.linalg.norm(r)) + 1e-9
     theta = math.atan2(r[1], r[0])
-    s = +1.0 if ccw else -1.0
+    s = -1.0 if ccw else +1.0
     chi_tan = theta + s * (math.pi / 2.0)
     echi = wrap(chi_tan - chi)
     return rho, abs(rho - R), chi_tan, echi
