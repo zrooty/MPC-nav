@@ -139,6 +139,31 @@ class TestLTVMPCMath(unittest.TestCase):
                 orig_w_mu, orig_w_u, orig_T, orig_cw
             )
 
+    def test_mid_flight_cw_ccw_reversal(self) -> None:
+        from scripts.live_web import LiveSimEngine
+
+        eng = LiveSimEngine()
+        eng.enabled = {"mpc": True, "l1": False, "pid": False, "pi": False}
+        for _ in range(250):
+            eng.step_once()
+        self.assertGreater(eng.snapshot()["uavs"]["mpc"]["mu_deg"], 10.0)
+
+        # Flip CW -> CCW mid-flight
+        eng.apply_control({"cw": False})
+        for _ in range(300):
+            eng.step_once()
+        s_ccw = eng.snapshot()["uavs"]["mpc"]
+        self.assertLess(s_ccw["mu_deg"], -10.0)
+        self.assertLess(abs(s_ccw["et"]), 1.0)
+
+        # Flip CCW -> CW mid-flight
+        eng.apply_control({"cw": True})
+        for _ in range(300):
+            eng.step_once()
+        s_cw = eng.snapshot()["uavs"]["mpc"]
+        self.assertGreater(s_cw["mu_deg"], 10.0)
+        self.assertLess(abs(s_cw["et"]), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

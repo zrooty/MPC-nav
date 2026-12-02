@@ -314,10 +314,11 @@ class LiveSimEngine:
                     self.l1.dir = d
                     self.pid.dir = d; self.pid.sign_dir = float(d)
                     self.pi.dir = d; self.pi.sign_dir = float(d)
-                    # Clear MPC warm-start so it immediately re-plans for the new direction
+                    # Clear MPC warm-start & reversal latch so it immediately re-plans
                     self.mpc._u_opt_seq = None
                     self.mpc._z_prev = None
                     self.mpc._y_prev = None
+                    self.mpc._reversing = False
             if "w_et" in payload:
                 self.w_et = float(np.clip(float(payload["w_et"]), 0.2, 20.0))
                 self.mpc.W.w_et = self.w_et

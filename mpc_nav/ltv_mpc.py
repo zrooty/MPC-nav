@@ -95,6 +95,8 @@ class LTVMPC_OSQP:
         self._z_prev = None
         self._y_prev = None
         self._u_opt_seq = None
+        self._reversing = False
+        self._rev_sign = float(self.path.dir_sign)
 
         # OSQP workspace & templates
         self._prob = None
@@ -280,6 +282,17 @@ class LTVMPC_OSQP:
              u_prev: float, V_meas: float | None = None) -> Tuple[float, Dict[str, Any]]:
         self._update_va_model(V_meas)
 
+        # Hysteresis latch for wrong-way reversal (e.g. mid-flight CW <-> CCW flip):
+        # enter when |e_chi| > 115 deg (never triggered during normal <=96 deg capture),
+        # exit once aligned within 60 deg of the new tangent.
+        _, echi_cur, _, _ = self._et_echi_and_C(x_cur, wind)
+        abs_echi_deg = abs(math.degrees(echi_cur))
+        if not self._reversing and abs_echi_deg > 115.0:
+            self._reversing = True
+            self._rev_sign = float(self.path.dir_sign)
+        elif self._reversing and abs_echi_deg < 60.0:
+            self._reversing = False
+
         N = self.N
         x_nom, u_nom_seq = self._build_nominal(x_cur, u_prev, wind)
 
@@ -319,7 +332,8 @@ class LTVMPC_OSQP:
         x_nom = np.zeros((N + 1, nx))
         x_nom[0, :] = x_cur
 
-        use_shifted = (self._u_opt_seq is not None
+        use_shifted = (not self._reversing
+                       and self._u_opt_seq is not None
                        and len(self._u_opt_seq) == N
                        and np.max(np.abs(self._u_opt_seq)) < 0.7 * self.mu_max)
         if use_shifted:
@@ -329,12 +343,22 @@ class LTVMPC_OSQP:
             return x_nom, u_nom_seq
 
         _, echi0, _, _ = self._et_echi_and_C(x_cur, wind)
-        if abs(echi0) > math.radians(45.0):
+        if self._reversing or abs(echi0) > math.radians(45.0):
+            # Break +/-180 deg symmetry toward the latched reversal direction
+            # (curves outside the centre singularity directly into the new orbit).
+            if self._reversing and abs(echi0) > math.radians(120.0):
+                echi0 = self._rev_sign * abs(echi0)
             u_nom_seq = np.empty(N, dtype=float)
             u_k_prev = float(np.clip(u_prev, -self.mu_max, self.mu_max))
-            u_lim = 0.85 * self.mu_max
+            u_lim = 0.90 * self.mu_max
+            echi_prev = echi0
             for k in range(N):
-                _, echi_k, _, _ = self._et_echi_and_C(x_nom[k, :], wind)
+                if k == 0:
+                    echi_k = echi0
+                else:
+                    _, raw_echi_k, _, _ = self._et_echi_and_C(x_nom[k, :], wind)
+                    echi_k = echi_prev + wrap(raw_echi_k - echi_prev)
+                    echi_prev = echi_k
                 mu_ss_k = self._mu_ss(x_nom[k, :], wind)
                 u_des = float(np.clip(mu_ss_k + echi_k, -u_lim, u_lim))
                 du = float(np.clip(u_des - u_k_prev, -self.du_max, self.du_max))
@@ -359,8 +383,23 @@ class LTVMPC_OSQP:
         circular orbit incurs zero bias.
         """
         N, nx, nu = self.N, self.nx, self.nu
-        Wst = np.diag([self.W.w_et, self.W.w_echi, self.W.w_mu])
-        WT = np.diag([self.W.w_et_T, self.W.w_echi_T, 0.0])
+
+        # While executing a wrong-way U-turn (self._reversing), temporarily drop the
+        # radial error penalty and boost course alignment so the radial cost barrier
+        # cannot trap the QP in the wrong-way orbit or interrupt the turn mid-way.
+        if self._reversing:
+            w_et_eff = 0.0
+            w_et_T_eff = 0.0
+            w_echi_eff = max(20.0, 15.0 * self.W.w_echi)
+            w_echi_T_eff = max(20.0, 15.0 * self.W.w_echi_T)
+        else:
+            w_et_eff = self.W.w_et
+            w_et_T_eff = self.W.w_et_T
+            w_echi_eff = self.W.w_echi
+            w_echi_T_eff = self.W.w_echi_T
+
+        Wst = np.diag([w_et_eff, w_echi_eff, self.W.w_mu])
+        WT = np.diag([w_et_T_eff, w_echi_T_eff, 0.0])
 
         nzx = (N + 1) * nx
         nzu = N * nu
@@ -372,13 +411,15 @@ class LTVMPC_OSQP:
         def su(k): return slice(nzx + k * nu, nzx + (k + 1) * nu)
 
         # Stage costs: state tracking (e_t, e_chi, mu - mu_ss) + control deviation (u - mu_ss).
-        # Unwrap e_chi continuously along the horizon so a nominal rollout passing
-        # near the circle centre cannot jump across ±pi and invert the turn direction.
+        # Unwrap e_chi continuously along the horizon and keep reversal turn sign latched.
         echi_prev = None
         for k in range(N):
             _, echi0, Ck, y0k = self._et_echi_and_C(x_nom[k, :], wind)
             if echi_prev is None:
-                echi_unw = echi0
+                if self._reversing and abs(echi0) > math.radians(120.0):
+                    echi_unw = self._rev_sign * abs(echi0)
+                else:
+                    echi_unw = echi0
             else:
                 echi_unw = echi_prev + wrap(echi0 - echi_prev)
             echi_prev = echi_unw
