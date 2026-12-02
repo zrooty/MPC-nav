@@ -105,6 +105,19 @@ class TestLateralLQR(unittest.TestCase):
         self.assertLess(mus_arr.max() - 25.0, 0.2, "Unexpected roll overshoot")
         self.assertAlmostEqual(mus_arr[-1], 25.0, delta=0.1)
 
+    def test_longitudinal_fixed_wing_physical_sanity(self) -> None:
+        weight = config.m_aircraft * 9.81
+        drag_cruise = config.k_drag * (config.Va_ref ** 2)
+        ld_ratio = weight / drag_cruise
+        tw_ratio = config.k_thrust / weight
+        thr_trim = drag_cruise / config.k_thrust
+        # Plausible small fixed-wing UAV envelope
+        self.assertGreater(ld_ratio, 4.0)
+        self.assertLess(ld_ratio, 20.0)
+        self.assertGreater(tw_ratio, 0.4)
+        self.assertLess(tw_ratio, 1.5)
+        self.assertAlmostEqual(config.thr0, thr_trim, delta=0.02)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,12 @@ PNGs, and a GIF). For fast iteration, disable the GIF:
 python -c "import mpc_nav.config as c; c.make_animation=False; import mpc_nav.main as m; m.main()"
 ```
 
+Or launch the **live interactive browser simulator** (zero extra dependencies):
+
+```bash
+python scripts/live_web.py
+```
+
 ## Layout
 
 | Path | What |

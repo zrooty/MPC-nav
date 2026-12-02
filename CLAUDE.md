@@ -75,7 +75,8 @@ Shared pieces:
 - **Inner loop**: every outer controller outputs a **bank-angle command
   `mu_ref`**; [lateral_lqr.py](mpc_nav/lateral_lqr.py) (`LateralLQR`) converts it
   to aileron.
-- **Wind**: [wind.py](mpc_nav/wind.py) (`constant`/`rotating`/`gust`/etc.).
+- **Wind & turbulence**: [wind.py](mpc_nav/wind.py) (`constant`/`rotating`/`gust`/etc.
+  plus MIL-F-8785C `DrydenTurbulence`: `none`/`light`/`moderate`/`severe`).
 - **Geometry**: [geometry.py](mpc_nav/geometry.py) (`CirclePath`, cross-track
   helpers, start-state).
 - **Outputs**: [metrics.py](mpc_nav/metrics.py) (CSVs **+ human-readable
@@ -100,11 +101,12 @@ CLI flags. Change behaviour there.
   ~`-6.3, -9.0 rad/s`, 0% overshoot, linear authority up to ~8 deg bank error).
   The plant is integrated in `config.inner_loop_substeps` (=5) sub-steps of
   `Ts/5`, recomputing aileron each sub-step (`simulation._step_plant`).
-- **Operating point is `Va_ref = 21 m/s`.** `k_thrust=60` is sized for it
-  (`k_thrust=9` capped airspeed at 10.6 m/s — old value). Two MPC params are
-  tied to this speed and were re-tuned for it: `N_horizon=40` (shorter overshoots
-  capture on the R=90 m orbit) and `w_du=300` (smaller makes the bank command
-  rough).
+- **Operating point is `Va_ref = 21 m/s`.** Longitudinal parameters are sized
+  for a realistic 1.2 kg fixed-wing UAV (`k_drag=0.005`, `k_thrust=9.0 N`,
+  $L/D \approx 5.3$, $T/W \approx 0.76$, `thr0=0.245`, `Kp_thr=0.15`,
+  `Ki_thr=0.05`). Two MPC params are tied to this speed: `N_horizon=40` (shorter
+  overshoots capture on the R=90 m orbit) and `w_du=300` (smaller makes the bank
+  command rough).
 - **PI is intentionally unstable** — kept as a documented negative baseline, not
   a bug to fix.
 - **Windows console is cp1252** — don't `print()` non-ASCII (λ, →, °). It raises
@@ -122,8 +124,9 @@ CLI flags. Change behaviour there.
   (parameters), `mavlink_io.py` (MAVLink protocol, telemetry reader & actuator
   sender), `mavlink_driver.py` (lateral guidance orchestrator, reuses `mpc_nav`
   controllers and re-exports config/IO), and `rtl_monitor.py`.
-- [scripts/](scripts/) — runnable tools/diagnostics: `sitl_auto_eval.py` (SITL
-  evaluation, imports `hardware.mavlink_driver`), `tune_l1.py`, `auto_tune.py`,
+- [scripts/](scripts/) — runnable tools/diagnostics: `live_web.py` (interactive
+  browser live simulator), `sitl_auto_eval.py` (SITL evaluation, imports
+  `hardware.mavlink_driver`), `tune_l1.py`, `auto_tune.py`,
   `bench_mpc_memory.py`, `plot_mavlog.py`, `lqr_roll_step.py`.
 - [tests/](tests/) — automated regression tests (`unittest` / `pytest`).
 - [docs/](docs/) — `docs/refs/` holds local reference PDFs (gitignored).

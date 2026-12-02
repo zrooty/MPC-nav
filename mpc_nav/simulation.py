@@ -6,7 +6,7 @@ import numpy as np
 
 from . import config
 from .geometry import CirclePath, make_start_state, orbit_metrics
-from .wind import wind_at
+from .wind import DrydenTurbulence, wind_at
 from .dynamics import rk4_step_long
 from .lateral_lqr import LateralLQR
 from .l1_loiter import L1Loiter
@@ -48,7 +48,9 @@ def build_controllers() -> Tuple[CirclePath, L1Loiter, L1Loiter, LTVMPC_OSQP,
 # Plant integration with sub-stepped LQR inner loop
 # ----------------------------------------------------------------------
 def _step_plant(x: np.ndarray, mu_ref: float, thr_cmd: float,
-                lateral_lqr: LateralLQR, wk: Tuple[float, float]) -> np.ndarray:
+                lateral_lqr: LateralLQR, wk: Tuple[float, float],
+                p_turb: float = 0.0,
+                wind_dot: Tuple[float, float] = (0.0, 0.0)) -> np.ndarray:
     """Advance the 7-state plant one outer step (config.Ts).
 
     Integrates the plant in ``config.inner_loop_substeps`` sub-steps,
@@ -62,7 +64,8 @@ def _step_plant(x: np.ndarray, mu_ref: float, thr_cmd: float,
         aileron_cmd = lateral_lqr.step(mu_ref, x[3], x[4])
         x = rk4_step_long(x, aileron_cmd, thr_cmd, dt, wk,
                           config.m_aircraft, config.k_drag,
-                          config.k_thrust, config.tau_thr)
+                          config.k_thrust, config.tau_thr,
+                          p_turb=p_turb, wind_dot=wind_dot)
     return x
 
 
@@ -147,12 +150,42 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
     blend = 0.0
     blend_rate = config.Ts / max(config.Ts, float(config.blend_seconds))
 
+    turb = DrydenTurbulence.from_config()
+    alpha_w = 1.0 - math.exp(-config.Ts / max(config.Ts, float(getattr(config, "wind_est_tau", 1.5))))
+    w_est1 = wind_at(0.0, state=x1)
+    w_est2 = wind_at(0.0, state=x2)
+    w_est3 = wind_at(0.0, state=x3)
+    w_est4 = wind_at(0.0, state=x4)
+
     for k in range(steps):
         t = k * config.Ts
-        wk1 = wind_at(t, state=x1)
-        wk2 = wind_at(t, state=x2)
-        wk3 = wind_at(t, state=x3)
-        wk4 = wind_at(t, state=x4)
+        ts = turb.step(config.Ts, config.Va_ref)
+        wdot = (ts.wdn, ts.wde)
+
+        wm1 = wind_at(t, state=x1)
+        wm2 = wind_at(t, state=x2)
+        wm3 = wind_at(t, state=x3)
+        wm4 = wind_at(t, state=x4)
+
+        wk1 = (wm1[0] + ts.wn, wm1[1] + ts.we)
+        wk2 = (wm2[0] + ts.wn, wm2[1] + ts.we)
+        wk3 = (wm3[0] + ts.wn, wm3[1] + ts.we)
+        wk4 = (wm4[0] + ts.wn, wm4[1] + ts.we)
+
+        if turb.enabled:
+            # Realistic wind estimator lag: controllers see low-pass filtered wind,
+            # while high-frequency Dryden gusts remain unmeasured disturbances.
+            w_est1 = ((1.0 - alpha_w) * w_est1[0] + alpha_w * wk1[0],
+                      (1.0 - alpha_w) * w_est1[1] + alpha_w * wk1[1])
+            w_est2 = ((1.0 - alpha_w) * w_est2[0] + alpha_w * wk2[0],
+                      (1.0 - alpha_w) * w_est2[1] + alpha_w * wk2[1])
+            w_est3 = ((1.0 - alpha_w) * w_est3[0] + alpha_w * wk3[0],
+                      (1.0 - alpha_w) * w_est3[1] + alpha_w * wk3[1])
+            w_est4 = ((1.0 - alpha_w) * w_est4[0] + alpha_w * wk4[0],
+                      (1.0 - alpha_w) * w_est4[1] + alpha_w * wk4[1])
+            wc1, wc2, wc3, wc4 = w_est1, w_est2, w_est3, w_est4
+        else:
+            wc1, wc2, wc3, wc4 = wk1, wk2, wk3, wk4
 
         # ---- Throttle PI for all plants
         thr_cmd1, integ1 = _throttle_step(x1[5], integ1)
@@ -160,21 +193,21 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
         thr_cmd3, integ3 = _throttle_step(x3[5], integ3)
         thr_cmd4, integ4 = _throttle_step(x4[5], integ4)
 
-        # ---- Bank commands
-        u1 = l1_green.command(x1, path, config.Va_ref, wk1)
-        uL1_cap = l1_orange.command(x2, path, config.Va_ref, wk2)
-        uMPC, qpinfo = mpc.step(x2[:mpc.nx], wk2, u_prev, V_meas=x2[5])
-        u3 = pi.command(x3, path, config.Va_ref, wk3)
-        u4 = pid.command(x4, path, config.Va_ref, wk4)
+        # ---- Bank commands (using controller wind estimate wc*)
+        u1 = l1_green.command(x1, path, config.Va_ref, wc1)
+        uL1_cap = l1_orange.command(x2, path, config.Va_ref, wc2)
+        uMPC, qpinfo = mpc.step(x2[:mpc.nx], wc2, u_prev, V_meas=x2[5])
+        u3 = pi.command(x3, path, config.Va_ref, wc3)
+        u4 = pid.command(x4, path, config.Va_ref, wc4)
 
         QPlog["iter"].append(qpinfo.get("iter", np.nan))
         QPlog["obj"].append(qpinfo.get("obj", np.nan))
         QPlog["status"].append(qpinfo.get("status", ""))
 
-        # ---- Hybrid L1 → MPC
+        # ---- Hybrid L1 -> MPC
         if config.use_hybrid_l1_mpc:
             mode, ok_cnt, blend, rerr, echi = _hybrid_update(
-                x2, mode, ok_cnt, blend, blend_rate, wk2)
+                x2, mode, ok_cnt, blend, blend_rate, wc2)
             u2 = (1.0 - blend) * uL1_cap + blend * uMPC
         else:
             rerr = 0.0
@@ -187,11 +220,11 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
             u2_applied = u2
 
         # ---- 7-state plant integration with sub-stepped LQR inner loop
-        #      (LQR mu_ref → aileron recomputed each sub-step inside _step_plant)
-        x1 = _step_plant(x1, u1, thr_cmd1, lateral_lqr, wk1)
-        x2 = _step_plant(x2, u2_applied, thr_cmd2, lateral_lqr, wk2)
-        x3 = _step_plant(x3, u3, thr_cmd3, lateral_lqr, wk3)
-        x4 = _step_plant(x4, u4, thr_cmd4, lateral_lqr, wk4)
+        #      (plant feels true wind wk* + roll turbulence + airspeed gust rate)
+        x1 = _step_plant(x1, u1, thr_cmd1, lateral_lqr, wk1, p_turb=ts.p, wind_dot=wdot)
+        x2 = _step_plant(x2, u2_applied, thr_cmd2, lateral_lqr, wk2, p_turb=ts.p, wind_dot=wdot)
+        x3 = _step_plant(x3, u3, thr_cmd3, lateral_lqr, wk3, p_turb=ts.p, wind_dot=wdot)
+        x4 = _step_plant(x4, u4, thr_cmd4, lateral_lqr, wk4, p_turb=ts.p, wind_dot=wdot)
 
         # ---- Logging
         for log, xk, uk in ((L1log, x1, u1), (MPClog, x2, u2_applied),

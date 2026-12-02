@@ -15,17 +15,17 @@ tau_mu      = 0.25          # [s] effective roll time constant of LQR closed-loo
                             #     (LQR dominant pole ≈ -4 rad/s → τ=0.25s, vs LOES 0.6s)
 
 # --------------- Longitudinal (airspeed) + throttle PI ---------------
-m_aircraft  = 1.2           # [kg] mass
-k_drag      = 0.08          # [N/(m/s)^2] drag coefficient aggregate
-k_thrust    = 60.0          # [N] max thrust, so T = k_thrust * thr.
+m_aircraft  = 1.2           # [kg] mass (weight W = 11.77 N)
+k_drag      = 0.005         # [N/(m/s)^2] 0.5*rho*S*CD (S~0.25 m^2, CD~0.033).
+                            #     Cruise drag at Va=21 m/s: D = 2.205 N (L/D ~ 5.3).
+k_thrust    = 9.0           # [N] max thrust (T/W = 0.76 for 1.2 kg fixed-wing UAV).
                             #     Steady level flight: k_thrust*thr = k_drag*V^2.
-                            #     Cruise at Va_ref=21 -> thr = 0.08*21^2/60 = 0.588;
-                            #     full throttle tops out at sqrt(60/0.08) = 27.4 m/s.
-                            #     (was 9.0, which capped airspeed at only 10.6 m/s.)
+                            #     Cruise at Va_ref=21 -> thr = 0.005*21^2/9.0 = 0.245;
+                            #     full-throttle static-thrust ceiling ~42.4 m/s.
 tau_thr     = 0.30          # [s] throttle first-order time constant
-thr0        = 0.59          # [-] initial throttle (~cruise for Va_ref=21)
-Kp_thr      = 2.9           # [-] PI throttle Kp on (Va_ref - V)
-Ki_thr      = 0.1           # [-] PI throttle Ki on (Va_ref - V)
+thr0        = 0.245         # [-] initial cruise trim throttle for Va_ref=21
+Kp_thr      = 0.15          # [-] PI throttle Kp (well-damped poles ~ -1.55+-0.82j, -0.41)
+Ki_thr      = 0.05          # [-] PI throttle Ki on (Va_ref - V)
 
 # --------------- Roll dynamics ---------------------------------------
 a_p = -4.5
@@ -44,6 +44,14 @@ gust_T         = 17.0         # gust: period [s]
 
 rw_sigma_deg_s = 15.0         # randomwalk (deterministic for reproducibility)
 rw_sigma_mps_s = 0.8
+
+# --------------- Dryden turbulence (MIL-F-8785C) ---------------------
+turbulence_level      = "none"   # "none" | "light" | "moderate" | "severe"
+turbulence_altitude_m = 50.0     # [m] low-altitude scale length reference
+turbulence_wingspan_m = 1.4      # [m] wingspan for roll-rate turbulence H_p(s)
+turbulence_seed       = 42       # deterministic seed for paired controller runs
+wind_est_tau          = 1.5      # [s] LPF time constant for controller wind estimate
+                                 #     when turbulence is active (unmeasured HF gusts)
 
 # --------------- Loiter path -----------------------------------------
 circle_C = (0.0, 0.0)         # center (North, East)

@@ -547,8 +547,8 @@ class LTVMPC_OSQP:
 
             self._prob = osqp.OSQP()
             self._prob.setup(P=self._P, q=q, A=self._A, l=l_vec, u=u_vec,
-                             verbose=False, eps_abs=1e-4, eps_rel=1e-4,
-                             polish=False, max_iter=4000, adaptive_rho=True)
+                             verbose=False, eps_abs=5e-4, eps_rel=5e-4,
+                             polishing=False, max_iter=4000, adaptive_rho=True)
             self._try_warm_start()
         else:
             P_data = self._gather_data_from_dense(P_num, self._P_tpl)

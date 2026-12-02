@@ -1,6 +1,6 @@
 """7-state plant dynamics with RK4 integrator.
 
-State vector x = [n, e, chi, mu, p, V, thr].
+State vector x = [n, e, chi, mu, p, V, thr], where ``chi`` is airspeed heading.
 """
 from __future__ import annotations
 import math
@@ -14,9 +14,18 @@ _G = 9.81
 
 def rk4_step_long(x: np.ndarray, aileron_cmd: float, thr_cmd: float, Ts: float,
                   wind: Tuple[float, float],
-                  m: float, k_d: float, k_t: float, tau_thr: float) -> np.ndarray:
-    """One RK4 step of the extended 7-state plant."""
+                  m: float, k_d: float, k_t: float, tau_thr: float,
+                  p_turb: float = 0.0,
+                  wind_dot: Tuple[float, float] = (0.0, 0.0)) -> np.ndarray:
+    """One RK4 step of the extended 7-state plant.
+
+    Optional turbulence inputs (default zero for calm air):
+    - ``p_turb`` [rad/s]: Dryden roll-rate gust entering ``p_dot = a_p*(p - p_turb) + b_p*ail``
+    - ``wind_dot`` [m/s^2]: horizontal gust rate ``(wdn, wde)`` coupling into airspeed
+      via ``V_dot = (T - D)/m - (wdn*cos(chi) + wde*sin(chi))``
+    """
     wn, we = wind
+    wdn, wde = wind_dot
 
     def f(z: np.ndarray) -> np.ndarray:
         n, e, chi, mu, p, V, thr = z
@@ -26,8 +35,8 @@ def rk4_step_long(x: np.ndarray, aileron_cmd: float, thr_cmd: float, Ts: float,
             V * math.sin(chi) + we,
             (_G / V_eff) * math.tan(mu),
             p,
-            config.a_p * p + config.b_p * aileron_cmd,
-            (k_t * thr - k_d * V * V) / m,
+            config.a_p * (p - p_turb) + config.b_p * aileron_cmd,
+            (k_t * thr - k_d * V * V) / m - (wdn * math.cos(chi) + wde * math.sin(chi)),
             (thr_cmd - thr) / tau_thr,
         ], dtype=float)
 
