@@ -12,6 +12,7 @@ Install once in editable mode so the packages are importable from anywhere
 ```bash
 pip install -e .                 # core sim
 pip install -e ".[hardware]"     # + pymavlink/psutil for the SITL driver
+pip install -e ".[dev]"          # + pytest (optional; unittest works out of the box)
 ```
 
 Then run the sim:
@@ -44,6 +45,14 @@ Dependencies: see [requirements.txt](requirements.txt) / [pyproject.toml](pyproj
 (`numpy scipy osqp matplotlib pandas`; `pymavlink psutil` only for the
 [hardware/](hardware/) SITL driver, not the sim package).
 
+### Tests & diagnostics
+
+Run the regression test suite before committing control changes:
+
+```bash
+python -m unittest discover -s tests -v     # zero extra deps (or `pytest` if installed)
+```
+
 Roll inner-loop sanity check: `python scripts/lqr_roll_step.py` (step bank response).
 
 ## Architecture (`mpc_nav/`)
@@ -59,12 +68,12 @@ initial state, in one time loop ([simulation.py](mpc_nav/simulation.py)):
 | x4 | PID (PI + radial-velocity damping) | [pid_loiter.py](mpc_nav/pid_loiter.py) | functional classical baseline |
 
 Shared pieces:
-- **Plant**: 7-state `[n, e, chi, mu, p, V, thr]` (N, E, course, bank, roll-rate,
-  airspeed, throttle), integrated in [dynamics.py](mpc_nav/dynamics.py)
+- **Plant**: 7-state `[n, e, chi, mu, p, V, thr]` (N, E, airspeed heading, bank,
+  roll-rate, airspeed, throttle), integrated in [dynamics.py](mpc_nav/dynamics.py)
   (`rk4_step_long`).
 - **Inner loop**: every outer controller outputs a **bank-angle command
   `mu_ref`**; [lateral_lqr.py](mpc_nav/lateral_lqr.py) (`LateralLQR`) converts it
-  to aileron. See sub-stepping gotcha below.
+  to aileron.
 - **Wind**: [wind.py](mpc_nav/wind.py) (`constant`/`rotating`/`gust`/etc.).
 - **Geometry**: [geometry.py](mpc_nav/geometry.py) (`CirclePath`, cross-track
   helpers, start-state).
@@ -76,11 +85,20 @@ CLI flags. Change behaviour there.
 
 ## Conventions & gotchas (learned the hard way)
 
-- **Inner-loop sub-stepping is required.** The LQR closed-loop roll pole is
-  ~-49 rad/s; at `Ts=0.1 s` that is under-sampled (|s·dt|≈5 > RK4 limit), giving
-  a bank-tracking bias. The plant is integrated in `config.inner_loop_substeps`
-  (=5) sub-steps of `Ts/5`, recomputing the aileron each one
-  (`simulation._step_plant`). Don't remove this.
+- **Standard NED coordinate & sign convention everywhere:**
+  - `0 rad = North`, `+pi/2 rad = East`, angle increases **clockwise (CW)**.
+  - Positive bank (`mu > 0`, right wing down) gives `chi_dot > 0` (**CW turn**);
+    `loiter_direction = +1` is CW (right bank), `-1` is CCW (left bank).
+  - State index 2 (`chi` in `dynamics.py`) is **airspeed heading** ($\psi$);
+    ground velocity is $v_g = V[\cos\psi, \sin\psi] + w$. MPC's `e_chi` tracks
+    ground course $\chi_g = \operatorname{atan2}(v_{g,e}, v_{g,n})$ so it crabs
+    into wind without bias.
+  - Trajectory plots use standard map orientation: **East on X**, **North on Y**.
+- **Inner-loop sub-stepping is kept for integration accuracy.** `LateralLQR`
+  includes plant roll damping `config.a_p` (critically damped poles at
+  ~`-6.3, -9.0 rad/s`, 0% overshoot, linear authority up to ~8 deg bank error).
+  The plant is integrated in `config.inner_loop_substeps` (=5) sub-steps of
+  `Ts/5`, recomputing aileron each sub-step (`simulation._step_plant`).
 - **Operating point is `Va_ref = 21 m/s`.** `k_thrust=60` is sized for it
   (`k_thrust=9` capped airspeed at 10.6 m/s — old value). Two MPC params are
   tied to this speed and were re-tuned for it: `N_horizon=40` (shorter overshoots
@@ -102,26 +120,32 @@ CLI flags. Change behaviour there.
 - [hardware/](hardware/) — MAVLink/SITL interface: `mavlink_driver.py` (lateral
   guidance driver, reuses `mpc_nav` controllers) and `rtl_monitor.py`.
 - [scripts/](scripts/) — runnable tools/diagnostics: `sitl_auto_eval.py` (SITL
-  evaluation, imports `hardware.mavlink_driver`), `tune_l1.py`, `plot_mavlog.py`,
-  `lqr_roll_step.py` (roll inner-loop step response).
-- [docs/](docs/) — `docs/refs/` holds reference PDFs (gitignored).
+  evaluation, imports `hardware.mavlink_driver`), `tune_l1.py`, `auto_tune.py`,
+  `bench_mpc_memory.py`, `plot_mavlog.py`, `lqr_roll_step.py`.
+- [tests/](tests/) — automated regression tests (`unittest` / `pytest`).
+- [docs/](docs/) — `docs/refs/` holds local reference PDFs (gitignored).
 - [legacy/](legacy/) — archived monolithic versions; do not edit.
 
 ## Tuning workflow
 
-Sweep a parameter by reloading the sim with overridden `config` values (see the
-diagnosis scripts referenced in `docs/`). General pattern: set
-`config.make_animation=False`, override the param, `importlib.reload` the
-`simulation` module, run `build_controllers()` + `simulate()`, score from
-`crosstrack_series`. Write best values back into `config.py` with a comment
-explaining why.
+Sweep a parameter by overriding `config` values (see `scripts/auto_tune.py` and
+`scripts/tune_l1.py`). General pattern: set `config.make_animation=False`,
+override the param, `importlib.reload` the `simulation` module if needed, run
+`build_controllers()` + `simulate()`, score from `crosstrack_series`. Write best
+values back into `config.py` with a comment explaining why, then re-run `tests/`.
 
-## graphify
+## graphify (optional, when `graphify` CLI is installed)
 
-This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
+This project can maintain a local knowledge graph at `graphify-out/` (gitignored)
+with god nodes, community structure, and cross-file relationships.
 
-Rules:
-- For codebase questions, first run `graphify query "<question>"` when graphify-out/graph.json exists. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<concept>"` for focused concepts. These return a scoped subgraph, usually much smaller than GRAPH_REPORT.md or raw grep output.
-- If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
-- Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
-- After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
+Rules (when `graphify` and `graphify-out/graph.json` are available):
+- For codebase questions, first run `graphify query "<question>"`. Use
+  `graphify path "<A>" "<B>"` for relationships and `graphify explain "<concept>"`
+  for focused concepts.
+- If `graphify-out/wiki/index.md` exists, use it for broad navigation instead of
+  raw source browsing.
+- Read `graphify-out/GRAPH_REPORT.md` only for broad architecture review or when
+  query/path/explain do not surface enough context.
+- After modifying code, run `graphify update .` to keep the graph current
+  (AST-only, no API cost).

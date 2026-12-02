@@ -21,6 +21,9 @@ hardware = [
     "pymavlink",
     "psutil",
 ]
+dev = [
+    "pytest",
+]
 
 [tool.setuptools]
 # Importable top-level packages. Installing with `pip install -e .` makes these

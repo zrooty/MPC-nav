@@ -33,7 +33,8 @@ python -c "import mpc_nav.config as c; c.make_animation=False; import mpc_nav.ma
 | [mpc_nav/](mpc_nav/) | Core simulation library (controllers, plant, metrics, plotting) |
 | [hardware/](hardware/) | MAVLink/SITL driver (`mavlink_driver.py`) and `rtl_monitor.py` |
 | [scripts/](scripts/) | Tools/diagnostics: `sitl_auto_eval.py`, `tune_l1.py`, `plot_mavlog.py`, `lqr_roll_step.py` |
-| [docs/](docs/) | Design/tuning notes; `docs/refs/` reference PDFs |
+| [tests/](tests/) | Automated regression tests (`python -m unittest discover -s tests -v`) |
+| [docs/](docs/) | Local reference PDFs under `docs/refs/` (gitignored) |
 | [legacy/](legacy/) | Archived monolithic versions — do not edit |
 
 Controllers compared: **L1** (baseline), **LTV-MPC** (main, OSQP),
