@@ -120,9 +120,11 @@ CLI flags. Change behaviour there.
   at 12 m/s, $T/W \approx 0.76$, `thr0=0.481`, `Kp_thr=0.28`, `Ki_thr=0.10`),
   with dynamic-pressure roll scaling, 40 ms aileron servo lag (`tau_ail=0.04`),
   40 ms command transport delay (`cmd_delay_s=0.04`), `turbulence_level="light"`,
-  and `sensor_noise_level="realistic"`. Two MPC params are tied to this speed:
-  `N_horizon=40` (shorter overshoots capture on the R=90 m orbit) and `w_du=300`
-  (smaller makes the bank command rough).
+  and `sensor_noise_level="realistic"`. Classical SQP-MPC uses Bryson-scaled
+  weights (`w_et=1.2`, `w_echi=20.0`, `w_mu=2.5`, `w_du=900.0`, terminal
+  `w_et_T=12.0`, `w_echi_T=100.0`, `w_mu_Term=15.0`) with `N_horizon=40`,
+  adaptive 2-pass SQP, exact crosswind `mu_ss`, and shared EKF-lite `StateFilter`
+  across L1/MPC/PID (RL weight adapter remains available via `use_rl_mpc_tuner`).
 - **PI is intentionally unstable** — kept as a documented negative baseline, not
   a bug to fix.
 - **Windows console is cp1252** — don't `print()` non-ASCII (λ, →, °). It raises

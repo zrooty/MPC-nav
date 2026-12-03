@@ -46,7 +46,8 @@ class LTVMPC_OSQP:
                  Va_lp_tau: float = 0.4, Va_nominal: float = 17.0,
                  use_w_du_scaling: bool = False,
                  lateral_lqr=None, a_p_roll: float = 0.0, b_p_roll: float = 0.0,
-                 extra_roll_delay_s: float = 0.0):
+                 extra_roll_delay_s: float = 0.0,
+                 sqp_iters: int = 2, sqp_tol_deg: float = 2.0):
         self.Ts = float(Ts)
         self.N = int(N)
         self.Va_model = float(Va_init)        # smoothed for linearisation
@@ -63,6 +64,8 @@ class LTVMPC_OSQP:
         self.mu_max = np.radians(bank_limit_deg)
         self.du_max = np.radians(slew_limit_deg_s) * self.Ts
         self.use_groundspeed_mu_ss = bool(use_groundspeed_mu_ss)
+        self.sqp_iters = max(1, int(sqp_iters))
+        self.sqp_tol_rad = math.radians(max(0.0, float(sqp_tol_deg)))
         self.nu = 1
 
         # ----- Pick 4- or 5-state model -----
@@ -223,12 +226,25 @@ class LTVMPC_OSQP:
         return et0, echi0, C, y0
 
     def _mu_ss(self, x: np.ndarray, wind: Tuple[float, float]) -> float:
-        """Steady-state centripetal bank angle (NED: +CW right, -CCW left)."""
-        Va = self.Va_model
+        """Exact wind-compensated steady-state centripetal bank angle (NED: +CW, -CCW).
+
+        Along a circle of radius R, ground course rate is chi_g_dot = Vg / R,
+        while chi_g_dot = (dchi_g/dpsi) * (g / Va) * tan(mu) with
+        dchi_g/dpsi = (v_g . v_a) / Vg^2 = (Va / Vg) * cos(psi - chi_g).
+        Solving yields tan(mu_ss) = Va * Vg / (g * R * dchi_g_dpsi)
+                                  = Vg^2 / (g * R * cos(psi - chi_g)).
+        """
+        Va = max(1.0, self.Va_model)
         if self.use_groundspeed_mu_ss:
-            vg = np.array([Va * np.cos(x[2]) + wind[0], Va * np.sin(x[2]) + wind[1]])
-            Vg = max(5.0, float(np.linalg.norm(vg)))
-            mu_ss_mag = math.atan2(Vg * Vg, _G * self.path.R)
+            van = Va * math.cos(x[2])
+            vae = Va * math.sin(x[2])
+            vgn = van + wind[0]
+            vge = vae + wind[1]
+            Vg2 = max(25.0, vgn * vgn + vge * vge)
+            Vg = math.sqrt(Vg2)
+            # Clamp dchi_g/dpsi away from zero for extreme tailwind/crosswind guards
+            dchig_dpsi = max(0.35, (vgn * van + vge * vae) / Vg2)
+            mu_ss_mag = math.atan2(Va * Vg, _G * self.path.R * dchig_dpsi)
         else:
             mu_ss_mag = math.atan2(Va * Va, _G * self.path.R)
         return (+mu_ss_mag) if self.path.cw else (-mu_ss_mag)
@@ -321,17 +337,42 @@ class LTVMPC_OSQP:
         N = self.N
         x_nom, u_nom_seq = self._build_nominal(x_cur, u_prev, wind, wind_dot)
 
-        # Linearisation around the nominal trajectory (x_nom, u_nom_seq)
-        Aks, Bks = [], []
-        for k in range(N):
-            A_k, B_k = self._AB_discrete(x_nom[k, :])
-            Aks.append(A_k)
-            Bks.append(B_k)
+        # Adaptive SQP loop: re-linearise around the updated optimal trajectory
+        # when the perturbation exceeds sqp_tol_rad (converges nonlinear dynamics
+        # during capture, strong gusts, and rotating wind; exits in 1 pass in SS).
+        u_cmd = float(u_prev)
+        info: Dict[str, Any] = {"status": "init", "fallback": True, "iter": 0, "obj": np.nan}
+        total_qp_iter = 0
+        for sqp_i in range(self.sqp_iters):
+            Aks, Bks = [], []
+            for k in range(N):
+                A_k, B_k = self._AB_discrete(x_nom[k, :])
+                Aks.append(A_k)
+                Bks.append(B_k)
 
-        P_num, q = self._build_cost(x_nom, u_nom_seq, u_prev, wind, wind_dot)
-        A_full, l_vec, u_vec = self._build_constraints(x_nom, u_nom_seq, u_prev, Aks, Bks)
+            P_num, q = self._build_cost(x_nom, u_nom_seq, u_prev, wind, wind_dot)
+            A_full, l_vec, u_vec = self._build_constraints(x_nom, u_nom_seq, u_prev, Aks, Bks)
 
-        u_cmd, info = self._solve_qp(P_num, q, A_full, l_vec, u_vec, u_nom_seq, u_prev)
+            u_cmd, info = self._solve_qp(P_num, q, A_full, l_vec, u_vec, u_nom_seq, u_prev)
+            it_i = info.get("iter", 0)
+            if isinstance(it_i, (int, float)) and not math.isnan(it_i):
+                total_qp_iter += int(it_i)
+
+            if info.get("fallback") or self._reversing or sqp_i + 1 >= self.sqp_iters or self._u_opt_seq is None:
+                break
+
+            max_du_step = float(np.max(np.abs(self._u_opt_seq - u_nom_seq)))
+            if max_du_step <= self.sqp_tol_rad:
+                break
+
+            # Roll out updated optimal sequence for the next SQP linearisation pass
+            u_nom_seq = np.clip(self._u_opt_seq.copy(), -self.mu_max, self.mu_max)
+            x_nom[0, :] = x_cur
+            for k in range(N):
+                wk = self._wind_at_step(wind, wind_dot, k, self.Ts)
+                x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_nom_seq[k], wk)
+
+        info["iter"] = total_qp_iter
         return u_cmd, info
 
     # ----- step() helpers --------------------------------------------
@@ -358,12 +399,17 @@ class LTVMPC_OSQP:
         x_nom = np.zeros((N + 1, nx))
         x_nom[0, :] = x_cur
 
+        # Always reuse the shifted optimal plan when available (no artificial
+        # 0.7*mu_max discard that previously caused flat constant-u linearisation
+        # during high-bank turns).
         use_shifted = (not self._reversing
                        and self._u_opt_seq is not None
-                       and len(self._u_opt_seq) == N
-                       and np.max(np.abs(self._u_opt_seq)) < 0.7 * self.mu_max)
+                       and len(self._u_opt_seq) == N)
         if use_shifted:
-            u_nom_seq = np.append(self._u_opt_seq[1:], self._u_opt_seq[-1])
+            u_nom_seq = np.clip(
+                np.append(self._u_opt_seq[1:], self._u_opt_seq[-1]),
+                -self.mu_max, self.mu_max,
+            )
             for k in range(N):
                 wk = self._wind_at_step(wind, wind_dot, k, self.Ts)
                 x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_nom_seq[k], wk)
@@ -396,10 +442,18 @@ class LTVMPC_OSQP:
                 u_k_prev = u_k
             return x_nom, u_nom_seq
 
-        u_nom_seq = np.full(N, u_prev, dtype=float)
+        # Cold start (step 0 with |e_chi| <= 45 deg): slew smoothly toward mu_ss
+        # instead of holding a flat constant u_prev across the entire horizon.
+        u_nom_seq = np.empty(N, dtype=float)
+        u_k_prev = float(np.clip(u_prev, -self.mu_max, self.mu_max))
         for k in range(N):
             wk = self._wind_at_step(wind, wind_dot, k, self.Ts)
-            x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_nom_seq[k], wk)
+            mu_ss_k = float(np.clip(self._mu_ss(x_nom[k, :], wk), -self.mu_max, self.mu_max))
+            du = float(np.clip(mu_ss_k - u_k_prev, -self.du_max, self.du_max))
+            u_k = float(np.clip(u_k_prev + du, -self.mu_max, self.mu_max))
+            u_nom_seq[k] = u_k
+            x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_k, wk)
+            u_k_prev = u_k
         return x_nom, u_nom_seq
 
     def _build_cost(self, x_nom: np.ndarray, u_nom_seq: np.ndarray,
@@ -415,13 +469,13 @@ class LTVMPC_OSQP:
         N, nx, nu = self.N, self.nx, self.nu
 
         # While executing a wrong-way U-turn (self._reversing), temporarily drop the
-        # radial error penalty and boost course alignment so the radial cost barrier
-        # cannot trap the QP in the wrong-way orbit or interrupt the turn mid-way.
+        # radial error penalty and use well-conditioned course alignment weights so
+        # OSQP stays fast/well-conditioned and cannot get trapped on the wrong side.
         if self._reversing:
             w_et_eff = 0.0
             w_et_T_eff = 0.0
-            w_echi_eff = max(20.0, 15.0 * self.W.w_echi)
-            w_echi_T_eff = max(20.0, 15.0 * self.W.w_echi_T)
+            w_echi_eff = max(60.0, self.W.w_echi)
+            w_echi_T_eff = max(100.0, self.W.w_echi_T)
         else:
             w_et_eff = self.W.w_et
             w_et_T_eff = self.W.w_et_T

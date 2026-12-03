@@ -23,6 +23,25 @@ def _make_mpc(cw: bool = True, N: int = 10) -> LTVMPC_OSQP:
 
 
 class TestLTVMPCMath(unittest.TestCase):
+    def test_exact_wind_compensated_mu_ss(self) -> None:
+        mpc = _make_mpc(cw=True, N=10)
+        Va = mpc.Va_model
+        R = mpc.path.R
+        # Zero wind: reduces to atan(Va^2 / (g*R))
+        x_n = np.array([0.0, -R, 0.0, 0.0, 0.0])
+        mu0 = mpc._mu_ss(x_n, (0.0, 0.0))
+        self.assertAlmostEqual(mu0, math.atan2(Va * Va, 9.81 * R), places=8)
+
+        # Strong crosswind (East 8 m/s while airspeed heading is North):
+        # exact mu_ss must satisfy dchi_g/dt = (dchi_g/dpsi) * (g/Va) * tan(mu_ss) == Vg / R
+        w = (0.0, 8.0)
+        mu_w = mpc._mu_ss(x_n, w)
+        vgn, vge = Va, 8.0
+        Vg = math.hypot(vgn, vge)
+        dchig_dpsi = (vgn * Va) / (Vg * Vg)
+        chig_dot = dchig_dpsi * (9.81 / Va) * math.tan(mu_w)
+        self.assertAlmostEqual(chig_dot, Vg / R, places=6)
+
     def test_wind_aware_output_jacobian(self) -> None:
         wind = (4.0, -3.0)
         x0 = np.array([75.0, -60.0, 1.2, 0.3, 0.05])

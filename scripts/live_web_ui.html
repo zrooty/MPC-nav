@@ -514,20 +514,20 @@
     <div class="section">
       <div class="sec-title"><span>MPC Live Weights</span></div>
       <label class="chk" style="margin-bottom:8px">
-        <input type="checkbox" id="chkRlTuner" checked />
-        <span>RL Adaptive Weights (online)</span>
+        <input type="checkbox" id="chkRlTuner" />
+        <span>RL Adaptive Weights (optional)</span>
       </label>
       <div class="ctrl">
-        <div class="ctrl-head"><span>w_et (cross-track)</span><span id="valWet">3.0</span></div>
-        <input type="range" id="slWet" min="0.5" max="12" step="0.1" value="3" />
+        <div class="ctrl-head"><span>w_et (cross-track)</span><span id="valWet">1.2</span></div>
+        <input type="range" id="slWet" min="0.5" max="12" step="0.1" value="1.2" />
       </div>
       <div class="ctrl">
-        <div class="ctrl-head"><span>w_echi (course)</span><span id="valWechi">4.0</span></div>
-        <input type="range" id="slWechi" min="0.5" max="12" step="0.1" value="4" />
+        <div class="ctrl-head"><span>w_echi (course)</span><span id="valWechi">20.0</span></div>
+        <input type="range" id="slWechi" min="1" max="40" step="0.5" value="20" />
       </div>
       <div class="ctrl">
-        <div class="ctrl-head"><span>w_du (smoothness)</span><span id="valWdu">300</span></div>
-        <input type="range" id="slWdu" min="20" max="1200" step="20" value="300" />
+        <div class="ctrl-head"><span>w_du (smoothness)</span><span id="valWdu">900</span></div>
+        <input type="range" id="slWdu" min="50" max="1500" step="20" value="900" />
       </div>
     </div>
   </aside>

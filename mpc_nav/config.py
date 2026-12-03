@@ -134,37 +134,29 @@ PID_Kd            = 0.150     # [rad/(m/s)]  damping on radial velocity
 PID_Ki            = 0.001     # [rad/(m·s)]  Ki=0 wins: centripetal FF handles SS offset
 PID_centripetal_ff = True
 
-# --------------- LTV-MPC weights -------------------------------------
-w_et     = 3.0
-w_echi   = 4.0
-w_mu     = 0.25
-w_u      = 1.0
-w_et_T   = 2.0
-w_echi_T = 3.0
+# --------------- LTV-MPC / SQP-MPC weights (Bryson-scaled) -----------
+# Balanced across meters (e_t) and radians (e_chi, mu, du), with terminal
+# weights (w_et_T, w_echi_T, w_mu_Term) larger than stage weights to
+# approximate the infinite-horizon cost-to-go across R = 65..200 m.
+w_et     = 1.2
+w_echi   = 20.0
+w_mu     = 2.5
+w_u      = 1.5
+w_et_T   = 12.0
+w_echi_T = 100.0
 
 # --------------- LTV-MPC horizon & smoothing -------------------------
-N_horizon      = 40           # steps (4.0s lookahead). At Va=21 m/s, N=15 (1.5s,
-                              # ~31m path) is too short to plan the turn-in to an
-                              # R=90m orbit -> capture overshoots to ~96m (RMS 23m).
-                              # N=40 (~84m lookahead, ~radius-scale) removes the
-                              # overshoot: MAX=63.6m=initial error, RMS 6.7m (beats
-                              # L1 7.1 / PID 6.8). Knee of the N-sweep; see
-                              # .docs/mpc_retune_va21.md.
-w_du           = 300.0        # weight on Δu (control-rate penalty). Was 40, which
-                              # under-penalised slew: MPC bank-rate RMS was 28.6 deg/s
-                              # (~2x rougher than L1/PID) and chattered in steady state.
-                              # w_du=300 cuts bank-rate RMS to 17.9 deg/s (near PID's
-                              # 15.6) with NO tracking cost (RMS 6.66->6.60). See
-                              # .docs/mpc_retune_va21.md sec.9.
-w_mu_Term      = 4.0          # terminal penalty on (mu_N - mu_ss)^2
+N_horizon      = 40           # steps (4.0s lookahead)
+w_du           = 900.0        # control-rate penalty on Δu (smooth & energy-efficient)
+w_mu_Term      = 15.0         # terminal penalty on (mu_N - mu_ss)^2
 use_cmd_filter = False        # keep False to assess controller behaviour
 alpha_cmd      = 0.30
 
-# --------------- Speed-aware Δu scaling & RL weight tuner ------------
+# --------------- Speed-aware Δu scaling & optional RL tuner ----------
 use_w_du_scaling     = False
 Va_nominal           = Va_ref
 use_mpc_state_filter = True    # EKF-lite kinematic state filter + wind-rate est before MPC
-use_rl_mpc_tuner     = True    # online RL MLP policy adapts (w_et, w_echi, w_mu, w_du)
+use_rl_mpc_tuner     = False   # optional RL weight adapter (Classical SQP-MPC is default)
 rl_policy_path       = ""      # empty -> built-in mpc_nav/weights/rl_mpc_policy.json
 
 # --------------- Hybrid L1 → MPC (orange) ----------------------------

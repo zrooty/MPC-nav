@@ -196,7 +196,10 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
 
     turb = DrydenTurbulence.from_config()
     sensors = SensorNoise.from_config()
-    mpc_filter = StateFilter(Ts=config.Ts) if getattr(config, "use_mpc_state_filter", True) else None
+    use_sf = bool(getattr(config, "use_mpc_state_filter", True))
+    l1_filter = StateFilter(Ts=config.Ts) if use_sf else None
+    mpc_filter = StateFilter(Ts=config.Ts) if use_sf else None
+    pid_filter = StateFilter(Ts=config.Ts) if use_sf else None
     rl_tuner = RLWeightTuner.from_config()
     act1 = ActuatorModel.from_config()
     act2 = ActuatorModel.from_config()
@@ -253,13 +256,19 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
         thr_cmd3, th_ref3 = tecs3.step(alt_ref, config.Va_ref, x3_m[7], x3_m[5], x3_m[8], x3_m[3])
         thr_cmd4, th_ref4 = tecs4.step(alt_ref, config.Va_ref, x4_m[7], x4_m[5], x4_m[8], x4_m[3])
 
-        # ---- Bank commands (using measured states & controller wind estimate wc*)
-        u1 = l1_green.command(x1_m, path, config.Va_ref, wc1)
-        uL1_cap = l1_orange.command(x2_m, path, config.Va_ref, wc2)
+        # Fair comparison: optionally run the same EKF-lite StateFilter on all controllers
+        use_sf = bool(getattr(config, "use_mpc_state_filter", True))
         if mpc_filter is not None:
             x2_f, wdot_est = mpc_filter.update(x2_m, wc2)
         else:
             x2_f, wdot_est = x2_m, (0.0, 0.0)
+        x1_f = l1_filter.update(x1_m, wc1)[0] if l1_filter is not None else x1_m
+        x4_f = pid_filter.update(x4_m, wc4)[0] if pid_filter is not None else x4_m
+        _ = use_sf
+
+        # ---- Bank commands (using EKF-lite filtered states & wind estimate wc*)
+        u1 = l1_green.command(x1_f, path, config.Va_ref, wc1)
+        uL1_cap = l1_orange.command(x2_f, path, config.Va_ref, wc2)
         if rl_tuner is not None:
             w_et_r, w_echi_r, w_mu_r, w_du_r = rl_tuner.compute_weights(
                 x2_f, path, wc2, wdot_est, u_prev, u_prev2, config.Ts, mpc.mu_max
@@ -267,7 +276,7 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
             mpc.set_weights(w_et_r, w_echi_r, w_mu_r, w_du_r)
         uMPC, qpinfo = mpc.step(x2_f[:mpc.nx], wc2, u_prev, V_meas=x2_f[5], wind_dot=wdot_est)
         u3 = pi.command(x3_m, path, config.Va_ref, wc3)
-        u4 = pid.command(x4_m, path, config.Va_ref, wc4)
+        u4 = pid.command(x4_f, path, config.Va_ref, wc4)
 
         QPlog["iter"].append(qpinfo.get("iter", np.nan))
         QPlog["obj"].append(qpinfo.get("obj", np.nan))

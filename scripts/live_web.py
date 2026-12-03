@@ -132,6 +132,9 @@ class LiveSimEngine:
             extra_roll_delay_s=extra_roll_delay,
         )
         self.mpc_filter = StateFilter(Ts=self.Ts)
+        self.filters: Dict[str, StateFilter] = {
+            k: StateFilter(Ts=self.Ts) for k in ("mpc", "l1", "pid", "pi")
+        }
         if self.rl_tuner is not None:
             self.rl_tuner.reset()
 
@@ -292,16 +295,16 @@ class LiveSimEngine:
                     continue
                 x = self.states[name]
                 xm = self.sensors.corrupt(x, ns)
+                if getattr(config, "use_mpc_state_filter", True) and name != "pi":
+                    xf, wdot_est = self.filters[name].update(xm, wk_ctrl)
+                else:
+                    xf, wdot_est = xm, (0.0, 0.0)
                 thr_cmd, th_ref = self.tecs[name].step(
                     self.alt_ref, config.Va_ref, xm[7], xm[5], xm[8], xm[3]
                 )
 
                 if name == "mpc":
                     t0 = time.perf_counter()
-                    if getattr(config, "use_mpc_state_filter", True):
-                        xf, wdot_est = self.mpc_filter.update(xm, wk_ctrl)
-                    else:
-                        xf, wdot_est = xm, (0.0, 0.0)
                     if self.use_rl_tuner and self.rl_tuner is not None:
                         w_et_r, w_echi_r, w_mu_r, w_du_r = self.rl_tuner.compute_weights(
                             xf, self.path, wk_ctrl, wdot_est,
@@ -321,9 +324,9 @@ class LiveSimEngine:
                     self.u_prev_mpc = u
                     self.mpc_pred = self._predict_mpc_arc(xf, wk_ctrl)
                 elif name == "l1":
-                    u = self.l1.command(xm, self.path, config.Va_ref, wk_ctrl)
+                    u = self.l1.command(xf, self.path, config.Va_ref, wk_ctrl)
                 elif name == "pid":
-                    u = self.pid.command(xm, self.path, config.Va_ref, wk_ctrl)
+                    u = self.pid.command(xf, self.path, config.Va_ref, wk_ctrl)
                 else:
                     u = self.pi.command(xm, self.path, config.Va_ref, wk_ctrl)
 
@@ -434,7 +437,7 @@ class LiveSimEngine:
                 self.mpc.W.w_et = self.w_et
             if "w_echi" in payload:
                 self.use_rl_tuner = False
-                self.w_echi = float(np.clip(float(payload["w_echi"]), 0.2, 20.0))
+                self.w_echi = float(np.clip(float(payload["w_echi"]), 0.2, 50.0))
                 self.mpc.W.w_echi = self.w_echi
             if "w_du" in payload:
                 self.use_rl_tuner = False
