@@ -26,7 +26,7 @@ def main() -> None:
                        save_gif=config.save_gif, save_mp4=config.save_mp4)
 
     print(f"Artifacts saved in: {run_dir}")
-    print(" - traj_compare_with_wind.png, et_compare.png, bank_compare.png, et_series_vs_time.png")
+    print(" - traj_compare_with_wind.png, et_compare.png, bank_compare.png, et_series_vs_time.png, altitude_and_surfaces.png")
     print(" - metrics_report.md (human-readable)")
     print(" - metrics_compare.csv, metrics_crosstrack.csv, et_series.csv, qp_stats.csv")
     if config.make_animation:

@@ -29,10 +29,12 @@ def radial_kinematics(x: np.ndarray, wind: Tuple[float, float],
 
     Centralises the ``+1e-9`` distance guard and the ``max(1.0, …)``
     groundspeed floor so the three controllers stay consistent.
+    Accepts both 7-state (2D) and 11-state (3D) state vectors.
     """
-    n, e, chi, mu, p, V, thr = x
+    n, e, chi, mu, p, V, thr = x[:7]
+    Vh = V * math.cos(float(x[8])) if len(x) >= 9 else V
     wn, we = wind
-    vg = np.array([V * math.cos(chi) + wn, V * math.sin(chi) + we])
+    vg = np.array([Vh * math.cos(chi) + wn, Vh * math.sin(chi) + we])
     Vg = max(1.0, float(np.linalg.norm(vg)))
     A = np.array([n, e]) - np.asarray(path.C, dtype=float)
     r = float(np.linalg.norm(A)) + 1e-9
@@ -56,12 +58,16 @@ class CirclePath:
         return math.atan2(r[1], r[0])
 
 
-def make_start_state(pos, heading_type, bank0, Va_init, thr_init) -> np.ndarray:
-    """Build the 7-state initial vector [n, e, chi, mu, p, V, thr].
+def make_start_state(pos, heading_type, bank0, Va_init, thr_init,
+                     h_init: float | None = None,
+                     gamma_init: float = 0.0,
+                     theta_init: float | None = None) -> np.ndarray:
+    """Build the 11-state initial vector [n, e, chi, mu, p, V, thr, h, gamma, theta, q].
 
     Uses standard NED heading convention matching dynamics.py:
     chi = 0 is North (n_dot = V), chi = +pi/2 is East (e_dot = V).
     """
+    from .dynamics import trim_alpha
     n0, e0 = pos
     if isinstance(heading_type, (int, float)):
         chi0 = float(heading_type)
@@ -73,7 +79,13 @@ def make_start_state(pos, heading_type, bank0, Va_init, thr_init) -> np.ndarray:
         chi0 = math.pi / 2.0
     else:
         raise ValueError("Unknown start_heading_type")
-    return np.array([n0, e0, chi0, bank0, 0.0, float(Va_init), float(thr_init)], dtype=float)
+    h0 = float(getattr(config, "start_alt", 50.0) if h_init is None else h_init)
+    gam0 = float(gamma_init)
+    th0 = float(gam0 + trim_alpha(float(Va_init), float(bank0)) if theta_init is None else theta_init)
+    return np.array(
+        [n0, e0, chi0, bank0, 0.0, float(Va_init), float(thr_init), h0, gam0, th0, 0.0],
+        dtype=float,
+    )
 
 
 def crosstrack_series(path: CirclePath, n_series, e_series) -> np.ndarray:

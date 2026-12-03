@@ -31,6 +31,10 @@ def _controller_row(et: np.ndarray, log: Dict[str, np.ndarray]) -> Dict[str, flo
     n_trans = min(len(et), int(round(40.0 / config.Ts)))   # first 40 s
     n_ss = min(len(et), int(round(80.0 / config.Ts)))      # last 80 s
     bank_rate = np.diff(np.degrees(log["u_cmd"])) / config.Ts if len(log["u_cmd"]) > 1 else np.array([0.0])
+    alt_ref = float(getattr(config, "alt_ref", 50.0))
+    eh_rms = _rms(log["h"] - alt_ref) if "h" in log and len(log["h"]) else 0.0
+    ail_rms = _rms(np.degrees(log["delta_a"])) if "delta_a" in log and len(log["delta_a"]) else 0.0
+    elev_rms = _rms(np.degrees(log["delta_e"])) if "delta_e" in log and len(log["delta_e"]) else 0.0
     return {
         "RMS": _rms(et),
         "MAX": float(ae.max()),
@@ -38,9 +42,13 @@ def _controller_row(et: np.ndarray, log: Dict[str, np.ndarray]) -> Dict[str, flo
         "settle": _settle_time(et, 5.0),
         "trans": _rms(et[:n_trans]),
         "ss": float(np.mean(ae[-n_ss:])),
+        "eh_rms": eh_rms,
         "bank_rms": _rms(np.degrees(log["mu"])),
         "bank_rate": _rms(bank_rate),
+        "ail_rms": ail_rms,
+        "elev_rms": elev_rms,
         "meanV": float(np.mean(log["V"])),
+        "minV": float(np.min(log["V"])),
     }
 
 
@@ -58,14 +66,20 @@ def _fmt_table(rows: Dict[str, Dict[str, float]]) -> str:
         ("settle",    "Settle <5m [s]"),
         ("trans",     "Transient RMS 0–40s [m]"),
         ("ss",        "Steady mean abs-err last 80s [m]"),
+        ("eh_rms",    "RMS altitude error e_h [m]"),
         ("bank_rms",  "Bank RMS [°]"),
         ("bank_rate", "Bank-rate RMS [°/s]"),
+        ("ail_rms",   "Aileron RMS [°]"),
+        ("elev_rms",  "Elevator RMS [°]"),
         ("meanV",     "Mean V [m/s]"),
+        ("minV",      "Min V [m/s]"),
     ]
     names = list(rows.keys())
     # 'best' = lowest, considering only non-divergent controllers (RMS < 100 m)
+    # Skip bolding descriptive speed columns (meanV, minV) where lowest is not best.
+    _no_best = {"meanV", "minV"}
     stable = [n for n in names if rows[n]["RMS"] < 100.0]
-    best = {key: (min(rows[n][key] for n in stable) if stable else None)
+    best = {key: (min(rows[n][key] for n in stable) if (stable and key not in _no_best) else None)
             for key, _ in cols}
 
     header = "| Metric | " + " | ".join(names) + " |"
@@ -86,9 +100,20 @@ def _fmt_table(rows: Dict[str, Dict[str, float]]) -> str:
 def _write_md_report(path: CirclePath, ets: Dict[str, np.ndarray],
                      logs: Dict[str, Dict[str, np.ndarray]]) -> None:
     from .wind import wind_mode_str
+    from .sensors import sensor_noise_str
     rows = {name: _controller_row(ets[name], logs[name]) for name in logs}
     wn, we = config.wind_mean
     wind_spd = float(np.hypot(wn, we))
+    tau_ail_ms = getattr(config, "tau_ail", 0.0) * 1000.0
+    delay_ms = getattr(config, "cmd_delay_s", 0.0) * 1000.0
+    aero_flags = []
+    if getattr(config, "k_drag_induced", 0.0) > 0.0:
+        aero_flags.append("induced-drag")
+    if getattr(config, "v_prop_max", 0.0) > 0.0:
+        aero_flags.append("prop-thrust")
+    if getattr(config, "use_dynamic_pressure_roll", False):
+        aero_flags.append("q-scaled-roll")
+    aero_str = ", ".join(aero_flags) if aero_flags else "ideal"
     md = f"""# Loiter Controller Comparison — Metrics Report
 
 **Operating point**
@@ -96,9 +121,13 @@ def _write_md_report(path: CirclePath, ets: Dict[str, np.ndarray],
 | Parameter | Value |
 |---|---|
 | Cruise airspeed `Va_ref` | {config.Va_ref:.1f} m/s |
+| Target altitude `alt_ref` | {getattr(config, "alt_ref", 50.0):.1f} m (TECS + Pitch LQR) |
 | Circle radius `R` | {config.circle_R:.0f} m |
 | Direction | {"CW" if config.cw else "CCW"} |
 | Wind | {wind_spd:.1f} m/s ({wind_mode_str()}) |
+| Sensor noise | {sensor_noise_str()} |
+| Plant aero | {aero_str} |
+| Actuator lag / delay | servo {tau_ail_ms:.0f} ms / delay {delay_ms:.0f} ms |
 | Sim duration `T_end` | {config.T_end:.0f} s |
 | Outer step `Ts` | {config.Ts:.2f} s |
 | MPC horizon `N` | {config.N_horizon} ({config.N_horizon * config.Ts:.1f} s) |
@@ -150,6 +179,12 @@ def prepare_metrics_and_save(path: CirclePath,
     cols.update({f"V_{n}": log["V"] for n, _, log in series_mpc_first})
     cols.update({f"thr_{n}": log["thr"] for n, _, log in series_mpc_first})
     cols.update({f"p_{n}": log["p"] for n, _, log in series_mpc_first})
+    if "h" in MPClog:
+        cols.update({f"h_{n}": log["h"] for n, _, log in series_mpc_first})
+    if "delta_a" in MPClog:
+        cols.update({f"delta_a_deg_{n}": np.degrees(log["delta_a"]) for n, _, log in series_mpc_first})
+    if "delta_e" in MPClog:
+        cols.update({f"delta_e_deg_{n}": np.degrees(log["delta_e"]) for n, _, log in series_mpc_first})
     cols.update({f"abs_e_t_{n}": np.abs(et) for n, et, _ in series_mpc_first})
     pd.DataFrame(cols).to_csv(savepath("et_series.csv"), index=False)
 

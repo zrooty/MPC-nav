@@ -32,13 +32,15 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from mpc_nav import config
-from mpc_nav.dynamics import rk4_step_long
+from mpc_nav.dynamics import ActuatorModel, rk4_step_long, stall_speed
 from mpc_nav.geometry import CirclePath, make_start_state
 from mpc_nav.l1_loiter import L1Loiter
 from mpc_nav.lateral_lqr import LateralLQR
 from mpc_nav.ltv_mpc import LTVMPC_OSQP, MPCWeights
 from mpc_nav.pi_loiter import PILoiter
 from mpc_nav.pid_loiter import PIDLoiter
+from mpc_nav.sensors import SENSOR_NOISE_PRESETS, SensorNoise
+from mpc_nav.tecs import TECSController
 from mpc_nav.wind import DRYDEN_PRESETS, DrydenTurbulence, TurbulenceSample
 
 _UI_HTML_PATH = pathlib.Path(__file__).resolve().with_name("live_web_ui.html")
@@ -47,7 +49,7 @@ _UI_HTML_PATH = pathlib.Path(__file__).resolve().with_name("live_web_ui.html")
 class LiveSimEngine:
     """Thread-safe real-time stepping wrapper around the mpc_nav controllers & plant."""
 
-    def __init__(self, max_trail: int = 900, max_chart: int = 300) -> None:
+    def __init__(self, max_trail: int = 180, max_chart: int = 300) -> None:
         self.lock = threading.Lock()
         self.max_trail = int(max_trail)
         self.max_chart = int(max_chart)
@@ -71,10 +73,19 @@ class LiveSimEngine:
         )
         self._last_turb = TurbulenceSample(0.0, 0.0, 0.0, 0.0, 0.0)
         self._wind_est: Tuple[float, float] = (float(wn0), float(we0))
+        self.sensor_noise_level: str = str(getattr(config, "sensor_noise_level", "none"))
+        self.sensors = SensorNoise(
+            level=self.sensor_noise_level,
+            gps_corr_tau=getattr(config, "gps_corr_tau", 1.0),
+            seed=getattr(config, "sensor_noise_seed", 101),
+        )
 
         self.circle_C: Tuple[float, float] = (float(config.circle_C[0]), float(config.circle_C[1]))
         self.circle_R: float = float(config.circle_R)
         self.cw: bool = bool(config.cw)
+        self.alt_ref: float = float(getattr(config, "alt_ref", 50.0))
+        self.bank_limit_deg: float = float(config.bank_limit_deg)
+        self.slew_limit_deg_s: float = float(config.slew_limit_deg_s)
 
         self.w_et: float = float(config.w_et)
         self.w_echi: float = float(config.w_echi)
@@ -97,18 +108,18 @@ class LiveSimEngine:
         self.path = CirclePath(self.circle_C, self.circle_R, cw=self.cw)
         d = self.path.dir_sign
 
-        self.l1 = L1Loiter(config.L1_period, config.L1_damping, config.bank_limit_deg, d)
-        self.pi = PILoiter(config.PI_Kp, config.PI_Ki, config.bank_limit_deg, d,
+        self.l1 = L1Loiter(config.L1_period, config.L1_damping, self.bank_limit_deg, d)
+        self.pi = PILoiter(config.PI_Kp, config.PI_Ki, self.bank_limit_deg, d,
                            self.Ts, use_centripetal_ff=config.PI_centripetal_ff)
         self.pid = PIDLoiter(config.PID_Kp, config.PID_Ki, config.PID_KD if hasattr(config, "PID_KD") else config.PID_Kd,
-                             config.bank_limit_deg, d, self.Ts,
+                             self.bank_limit_deg, d, self.Ts,
                              use_centripetal_ff=config.PID_centripetal_ff)
         weights = MPCWeights(
             self.w_et, self.w_echi, config.w_mu, config.w_u, config.w_et_T, config.w_echi_T
         )
         self.mpc = LTVMPC_OSQP(
             Ts=self.Ts, N=config.N_horizon, Va_init=config.Va_ref, tau_mu=config.tau_mu,
-            bank_limit_deg=config.bank_limit_deg, slew_limit_deg_s=config.slew_limit_deg_s,
+            bank_limit_deg=self.bank_limit_deg, slew_limit_deg_s=self.slew_limit_deg_s,
             weights=weights, path=self.path, w_du=self.w_du, w_mu_Term=config.w_mu_Term,
             use_groundspeed_mu_ss=True, Va_nominal=config.Va_nominal,
             use_w_du_scaling=config.use_w_du_scaling,
@@ -120,7 +131,12 @@ class LiveSimEngine:
             config.start_bank, config.Va_ref, config.thr0,
         )
         self.states: Dict[str, np.ndarray] = {k: x0.copy() for k in ("mpc", "l1", "pid", "pi")}
-        self.thr_integ: Dict[str, float] = {k: 0.0 for k in ("mpc", "l1", "pid", "pi")}
+        self.actuators: Dict[str, ActuatorModel] = {
+            k: ActuatorModel.from_config() for k in ("mpc", "l1", "pid", "pi")
+        }
+        self.tecs: Dict[str, TECSController] = {
+            k: TECSController(Ts=self.Ts) for k in ("mpc", "l1", "pid", "pi")
+        }
         self.u_cmd: Dict[str, float] = {k: float(config.start_bank) for k in ("mpc", "l1", "pid", "pi")}
         self.u_prev_mpc: float = float(config.start_bank)
 
@@ -130,6 +146,7 @@ class LiveSimEngine:
         }
         self.t_hist: deque = deque(maxlen=self.max_chart)
         self.et_hist: Dict[str, deque] = {k: deque(maxlen=self.max_chart) for k in ("mpc", "l1", "pid", "pi")}
+        self.h_hist: Dict[str, deque] = {k: deque(maxlen=self.max_chart) for k in ("mpc", "l1", "pid", "pi")}
         self.mu_hist: Dict[str, deque] = {k: deque(maxlen=self.max_chart) for k in ("mpc", "l1", "pid", "pi")}
 
         # Running RMS accumulators
@@ -144,6 +161,8 @@ class LiveSimEngine:
         self.turb.set_level(self.turbulence_level)
         self.turb.reset()
         self._last_turb = TurbulenceSample(0.0, 0.0, 0.0, 0.0, 0.0)
+        self.sensors.set_level(self.sensor_noise_level)
+        self.sensors.reset()
         self._wind_est = self._current_wind()
 
     # ----- Physics helpers ------------------------------------------------
@@ -177,16 +196,48 @@ class LiveSimEngine:
 
     def _step_plant(self, x: np.ndarray, mu_ref: float, thr_cmd: float,
                     wk: Tuple[float, float], p_turb: float = 0.0,
-                    wind_dot: Tuple[float, float] = (0.0, 0.0)) -> np.ndarray:
+                    wind_dot: Tuple[float, float] = (0.0, 0.0),
+                    actuator: ActuatorModel | None = None,
+                    imu_noise: Tuple[float, ...] = (0.0, 0.0),
+                    theta_ref: float | None = None,
+                    wz: float = 0.0,
+                    wdz: float = 0.0) -> np.ndarray:
         nsub = max(1, int(config.inner_loop_substeps))
         dt = self.Ts / nsub
+        dmu = float(imu_noise[0]) if len(imu_noise) > 0 else 0.0
+        dp = float(imu_noise[1]) if len(imu_noise) > 1 else 0.0
+        dgam = float(imu_noise[2]) if len(imu_noise) > 2 else 0.0
+        dth = float(imu_noise[3]) if len(imu_noise) > 3 else 0.0
+        dq = float(imu_noise[4]) if len(imu_noise) > 4 else 0.0
+        use_3d = (theta_ref is not None and len(x) >= 11)
         for _ in range(nsub):
-            ail = self.lqr.step(mu_ref, x[3], x[4])
-            x = rk4_step_long(
-                x, ail, thr_cmd, dt, wk,
-                config.m_aircraft, config.k_drag, config.k_thrust, config.tau_thr,
-                p_turb=p_turb, wind_dot=wind_dot,
-            )
+            if use_3d:
+                if actuator is not None:
+                    mu_eff, thr_eff, th_eff = actuator.delay_commands_3d(mu_ref, thr_cmd, theta_ref)
+                else:
+                    mu_eff, thr_eff, th_eff = mu_ref, thr_cmd, theta_ref
+                ail_cmd = self.lqr.step(mu_eff, x[3] + dmu, x[4] + dp)
+                elev_cmd = self.lqr.step_pitch(th_eff, x[9] + dth, x[10] + dq, gamma=x[8] + dgam)
+                ail_actual = actuator.step_aileron(ail_cmd, dt) if actuator is not None else ail_cmd
+                elev_actual = actuator.step_elevator(elev_cmd, dt) if actuator is not None else elev_cmd
+                x = rk4_step_long(
+                    x, ail_actual, thr_eff, dt, wk,
+                    config.m_aircraft, config.k_drag, config.k_thrust, config.tau_thr,
+                    p_turb=p_turb, wind_dot=wind_dot,
+                    elevator_cmd=elev_actual, wz=wz, wdz=wdz,
+                )
+            else:
+                if actuator is not None:
+                    mu_eff, thr_eff = actuator.delay_commands(mu_ref, thr_cmd)
+                else:
+                    mu_eff, thr_eff = mu_ref, thr_cmd
+                ail_cmd = self.lqr.step(mu_eff, x[3] + dmu, x[4] + dp)
+                ail_actual = actuator.step_aileron(ail_cmd, dt) if actuator is not None else ail_cmd
+                x = rk4_step_long(
+                    x, ail_actual, thr_eff, dt, wk,
+                    config.m_aircraft, config.k_drag, config.k_thrust, config.tau_thr,
+                    p_turb=p_turb, wind_dot=wind_dot,
+                )
         return x
 
     def _cross_track(self, x: np.ndarray) -> float:
@@ -211,6 +262,8 @@ class LiveSimEngine:
             self._last_turb = ts
             wk_plant = (wm[0] + ts.wn, wm[1] + ts.we)
             wdot = (ts.wdn, ts.wde)
+            ns = self.sensors.step(self.Ts)
+            imu_n = (ns.dmu, ns.dp, ns.dgamma, ns.dtheta, ns.dq)
 
             if self.turb.enabled:
                 tau_est = max(self.Ts, float(getattr(config, "wind_est_tau", 1.5)))
@@ -228,31 +281,40 @@ class LiveSimEngine:
                 if not self.enabled[name]:
                     continue
                 x = self.states[name]
-                thr_cmd, self.thr_integ[name] = self._throttle_step(x[5], self.thr_integ[name])
+                xm = self.sensors.corrupt(x, ns)
+                thr_cmd, th_ref = self.tecs[name].step(
+                    self.alt_ref, config.Va_ref, xm[7], xm[5], xm[8], xm[3]
+                )
 
                 if name == "mpc":
                     t0 = time.perf_counter()
-                    u, qpinfo = self.mpc.step(x[:self.mpc.nx], wk_ctrl, self.u_prev_mpc, V_meas=x[5])
+                    u, qpinfo = self.mpc.step(xm[:self.mpc.nx], wk_ctrl, self.u_prev_mpc, V_meas=xm[5])
                     self.qp_solve_ms = (time.perf_counter() - t0) * 1e3
                     self.qp_status = str(qpinfo.get("status", ""))
                     it = qpinfo.get("iter", 0)
                     self.qp_iter = int(it) if (it == it) else 0
                     self.u_prev_mpc = u
-                    self.mpc_pred = self._predict_mpc_arc(x, wk_ctrl)
+                    self.mpc_pred = self._predict_mpc_arc(xm, wk_ctrl)
                 elif name == "l1":
-                    u = self.l1.command(x, self.path, config.Va_ref, wk_ctrl)
+                    u = self.l1.command(xm, self.path, config.Va_ref, wk_ctrl)
                 elif name == "pid":
-                    u = self.pid.command(x, self.path, config.Va_ref, wk_ctrl)
+                    u = self.pid.command(xm, self.path, config.Va_ref, wk_ctrl)
                 else:
-                    u = self.pi.command(x, self.path, config.Va_ref, wk_ctrl)
+                    u = self.pi.command(xm, self.path, config.Va_ref, wk_ctrl)
 
                 self.u_cmd[name] = float(u)
-                x_next = self._step_plant(x, float(u), thr_cmd, wk_plant, p_turb=ts.p, wind_dot=wdot)
+                x_next = self._step_plant(
+                    x, float(u), thr_cmd, wk_plant,
+                    p_turb=ts.p, wind_dot=wdot,
+                    actuator=self.actuators[name], imu_noise=imu_n,
+                    theta_ref=th_ref, wz=ts.wz, wdz=ts.wdz,
+                )
                 self.states[name] = x_next
 
                 et = self._cross_track(x_next)
                 self.trails[name].append((float(x_next[0]), float(x_next[1])))
                 self.et_hist[name].append(round(et, 3))
+                self.h_hist[name].append(round(float(x_next[7]), 2))
                 self.mu_hist[name].append(round(math.degrees(x_next[3]), 2))
                 self._et_sq_sum[name] += et * et
                 self._et_cnt[name] += 1
@@ -264,6 +326,7 @@ class LiveSimEngine:
             for name in ("mpc", "l1", "pid", "pi"):
                 if not self.enabled[name]:
                     self.et_hist[name].append(None)
+                    self.h_hist[name].append(None)
                     self.mu_hist[name].append(None)
 
     def apply_control(self, payload: Dict[str, Any]) -> None:
@@ -298,9 +361,26 @@ class LiveSimEngine:
                 if self.turbulence_level == "none":
                     self.turb.reset()
                     self._last_turb = TurbulenceSample(0.0, 0.0, 0.0, 0.0, 0.0)
+            if "sensor_noise_level" in payload and str(payload["sensor_noise_level"]).lower() in SENSOR_NOISE_PRESETS:
+                self.sensor_noise_level = str(payload["sensor_noise_level"]).lower()
+                self.sensors.set_level(self.sensor_noise_level)
+                if self.sensor_noise_level == "none":
+                    self.sensors.reset()
             if "circle_R" in payload:
                 self.circle_R = float(np.clip(float(payload["circle_R"]), 40.0, 220.0))
                 self.path.R = self.circle_R
+            if "alt_ref" in payload:
+                self.alt_ref = float(np.clip(float(payload["alt_ref"]), 20.0, 150.0))
+            if "bank_limit_deg" in payload:
+                self.bank_limit_deg = float(np.clip(float(payload["bank_limit_deg"]), 20.0, 60.0))
+                lim_rad = math.radians(self.bank_limit_deg)
+                self.mpc.mu_max = lim_rad
+                self.l1.bank_lim = lim_rad
+                self.pid.bank_lim = lim_rad
+                self.pi.bank_lim = lim_rad
+            if "slew_limit_deg_s" in payload:
+                self.slew_limit_deg_s = float(np.clip(float(payload["slew_limit_deg_s"]), 10.0, 80.0))
+                self.mpc.du_max = math.radians(self.slew_limit_deg_s) * self.Ts
             if "circle_C" in payload:
                 cn, ce = payload["circle_C"]
                 self.circle_C = (float(cn), float(ce))
@@ -344,18 +424,24 @@ class LiveSimEngine:
                 et = self._cross_track(x)
                 cnt = self._et_cnt[name]
                 rms = math.sqrt(self._et_sq_sum[name] / cnt) if cnt > 0 else 0.0
-                vgn = x[5] * math.cos(x[2]) + wn
-                vge = x[5] * math.sin(x[2]) + we
+                vgn = x[5] * math.cos(x[8]) * math.cos(x[2]) + wn
+                vge = x[5] * math.cos(x[8]) * math.sin(x[2]) + we
+                act = self.actuators[name]
                 uavs[name] = {
                     "enabled": self.enabled[name],
                     "n": round(float(x[0]), 2),
                     "e": round(float(x[1]), 2),
+                    "h": round(float(x[7]), 2),
                     "chi": round(float(x[2]), 4),
                     "chi_g": round(float(math.atan2(vge, vgn)), 4),
                     "mu_deg": round(math.degrees(x[3]), 2),
+                    "theta_deg": round(math.degrees(x[9]), 2),
+                    "da_deg": round(math.degrees(act.delta_a), 2),
+                    "de_deg": round(math.degrees(act.delta_e), 2),
                     "u_cmd_deg": round(math.degrees(self.u_cmd[name]), 2),
                     "va": round(float(x[5]), 2),
                     "vg": round(float(math.hypot(vgn, vge)), 2),
+                    "v_stall": round(stall_speed(float(x[3])), 2),
                     "et": round(et, 2),
                     "rms": round(rms, 2),
                     "trail": [[round(p[0], 1), round(p[1], 1)] for p in self.trails[name]],
@@ -366,7 +452,10 @@ class LiveSimEngine:
                 "step": self.step_count,
                 "running": self.running,
                 "speed": self.speed,
-                "bank_limit_deg": float(config.bank_limit_deg),
+                "bank_limit_deg": round(self.bank_limit_deg, 1),
+                "slew_limit_deg_s": round(self.slew_limit_deg_s, 1),
+                "alt_ref": round(self.alt_ref, 1),
+                "sensor_noise_level": self.sensor_noise_level,
                 "circle": {
                     "cn": round(self.path.C[0], 2),
                     "ce": round(self.path.C[1], 2),
@@ -376,6 +465,7 @@ class LiveSimEngine:
                 "wind": {
                     "wn": round(wn, 2),
                     "we": round(we, 2),
+                    "wz": round(ts.wz, 2),
                     "speed": round(math.hypot(wn, we), 2),
                     "base_speed": round(self.wind_speed, 2),
                     "dir_deg": round(self.wind_dir_deg, 1),
@@ -400,6 +490,7 @@ class LiveSimEngine:
                 "charts": {
                     "t": list(self.t_hist),
                     "et": {k: list(self.et_hist[k]) for k in ("mpc", "l1", "pid", "pi")},
+                    "h": {k: list(self.h_hist[k]) for k in ("mpc", "l1", "pid", "pi")},
                     "mu": {k: list(self.mu_hist[k]) for k in ("mpc", "l1", "pid", "pi")},
                 },
             }

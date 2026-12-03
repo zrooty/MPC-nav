@@ -26,9 +26,13 @@ class TestLiveSimEngine(unittest.TestCase):
             "cw": False,
             "circle_C": [20.0, -30.0],
             "circle_R": 120.0,
+            "alt_ref": 75.0,
+            "bank_limit_deg": 50.0,
+            "slew_limit_deg_s": 25.0,
             "wind_speed": 6.5,
             "wind_dir_deg": 90.0,
             "wind_mode": "gust",
+            "sensor_noise_level": "low",
             "w_et": 5.0,
             "w_echi": 3.0,
             "w_du": 250.0,
@@ -40,8 +44,16 @@ class TestLiveSimEngine(unittest.TestCase):
         self.assertEqual(snap2["circle"]["cn"], 20.0)
         self.assertEqual(snap2["circle"]["ce"], -30.0)
         self.assertEqual(snap2["circle"]["r"], 120.0)
+        self.assertEqual(snap2["alt_ref"], 75.0)
+        self.assertEqual(snap2["bank_limit_deg"], 50.0)
+        self.assertEqual(snap2["slew_limit_deg_s"], 25.0)
+        self.assertIn("h", snap2["charts"])
+        self.assertIn("da_deg", snap2["uavs"]["mpc"])
+        self.assertIn("de_deg", snap2["uavs"]["mpc"])
         self.assertEqual(snap2["l1_dir"] if "l1_dir" in snap2 else eng.l1.dir, -1)
         self.assertTrue(snap2["wind"]["gust_active"])
+        self.assertEqual(snap2["sensor_noise_level"], "low")
+        self.assertGreater(snap2["uavs"]["mpc"]["v_stall"], 7.5)
         self.assertEqual(snap2["mpc_weights"]["w_et"], 5.0)
         self.assertEqual(snap2["mpc_weights"]["w_du"], 250.0)
 

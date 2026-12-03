@@ -5,6 +5,14 @@ import unittest
 import numpy as np
 
 from mpc_nav import config
+from mpc_nav.dynamics import (
+    ActuatorModel,
+    compute_drag,
+    compute_thrust,
+    rk4_step_long,
+    stall_speed,
+    trim_throttle,
+)
 from mpc_nav.geometry import (
     CirclePath,
     make_start_state,
@@ -13,6 +21,8 @@ from mpc_nav.geometry import (
     wrap,
 )
 from mpc_nav.lateral_lqr import LateralLQR
+from mpc_nav.sensors import SensorNoise
+from mpc_nav.tecs import TECSController
 
 
 class TestNEDGeometry(unittest.TestCase):
@@ -107,16 +117,131 @@ class TestLateralLQR(unittest.TestCase):
 
     def test_longitudinal_fixed_wing_physical_sanity(self) -> None:
         weight = config.m_aircraft * 9.81
-        drag_cruise = config.k_drag * (config.Va_ref ** 2)
+        drag_cruise = compute_drag(config.Va_ref, mu=0.0)
         ld_ratio = weight / drag_cruise
         tw_ratio = config.k_thrust / weight
-        thr_trim = drag_cruise / config.k_thrust
+        thr_trim = trim_throttle(config.Va_ref, mu=0.0)
         # Plausible small fixed-wing UAV envelope
         self.assertGreater(ld_ratio, 4.0)
         self.assertLess(ld_ratio, 20.0)
         self.assertGreater(tw_ratio, 0.4)
         self.assertLess(tw_ratio, 1.5)
         self.assertAlmostEqual(config.thr0, thr_trim, delta=0.02)
+
+    def test_induced_drag_and_prop_thrust_physics(self) -> None:
+        # Induced drag rises strictly with bank angle via 1/cos^2(mu)
+        d_level = compute_drag(config.Va_ref, mu=0.0)
+        d_bank35 = compute_drag(config.Va_ref, mu=math.radians(35.0))
+        self.assertGreater(d_bank35, d_level)
+        # At slower airspeed, induced drag penalty in a turn is proportionally larger
+        d_slow_0 = compute_drag(14.0, mu=0.0)
+        d_slow_35 = compute_drag(14.0, mu=math.radians(35.0))
+        self.assertGreater(d_slow_35 - d_slow_0, d_bank35 - d_level)
+
+        # Propeller thrust decreases with airspeed and clamps at zero at pitch speed
+        t_static = compute_thrust(1.0, 0.0)
+        t_cruise = compute_thrust(1.0, config.Va_ref)
+        t_pitch = compute_thrust(1.0, config.v_prop_max)
+        self.assertAlmostEqual(t_static, config.k_thrust, places=6)
+        self.assertLess(t_cruise, t_static)
+        self.assertGreater(t_cruise, d_bank35)
+        self.assertEqual(t_pitch, 0.0)
+
+        # Stall speed rises with bank angle
+        self.assertAlmostEqual(stall_speed(0.0), config.v_stall_level, places=6)
+        self.assertGreater(stall_speed(math.radians(35.0)), stall_speed(0.0))
+
+    def test_dynamic_pressure_roll_scaling(self) -> None:
+        ail = math.radians(10.0)
+        dt = 0.02
+        x_slow = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 14.0, config.thr0])
+        x_nom = np.array([0.0, 0.0, 0.0, 0.0, 0.0, config.Va_ref, config.thr0])
+        x_fast = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 26.0, config.thr0])
+
+        p_slow = rk4_step_long(x_slow, ail, config.thr0, dt, (0.0, 0.0),
+                               config.m_aircraft, config.k_drag, config.k_thrust,
+                               config.tau_thr, use_q_roll=True)[4]
+        p_nom = rk4_step_long(x_nom, ail, config.thr0, dt, (0.0, 0.0),
+                              config.m_aircraft, config.k_drag, config.k_thrust,
+                              config.tau_thr, use_q_roll=True)[4]
+        p_fast = rk4_step_long(x_fast, ail, config.thr0, dt, (0.0, 0.0),
+                               config.m_aircraft, config.k_drag, config.k_thrust,
+                               config.tau_thr, use_q_roll=True)[4]
+        self.assertLess(p_slow, p_nom)
+        self.assertLess(p_nom, p_fast)
+
+    def test_actuator_delay_and_servo_lag(self) -> None:
+        act = ActuatorModel(dt_sub=0.02, tau_ail=0.04, aileron_slew_deg_s=350.0,
+                            aileron_limit_deg=25.0, cmd_delay_s=0.04,
+                            init_mu_ref=0.0, init_thr_cmd=0.5)
+        self.assertEqual(act.delay_steps, 2)
+        # First two pushes return initial buffered value; third returns first new command
+        self.assertEqual(act.delay_commands(0.3, 0.6), (0.0, 0.5))
+        self.assertEqual(act.delay_commands(0.4, 0.7), (0.0, 0.5))
+        self.assertEqual(act.delay_commands(0.5, 0.8), (0.3, 0.6))
+
+        # Step response of aileron servo is lagged and monotonic toward target
+        target = math.radians(20.0)
+        d1 = act.step_aileron(target)
+        d2 = act.step_aileron(target)
+        self.assertGreater(d1, 0.0)
+        self.assertLess(d1, target)
+        self.assertGreater(d2, d1)
+        for _ in range(40):
+            d_end = act.step_aileron(target)
+        self.assertAlmostEqual(d_end, target, places=4)
+
+    def test_sensor_noise_presets_and_reproducibility(self) -> None:
+        s_none = SensorNoise(level="none", seed=7)
+        x = np.array([10.0, 20.0, 0.5, 0.2, 0.01, 21.0, 0.48, 50.0, 0.0, 0.02, 0.0])
+        sample0 = s_none.step(0.1)
+        self.assertTrue(all(v == 0.0 for v in sample0))
+        self.assertTrue(np.array_equal(s_none.corrupt(x, sample0), x))
+
+        s1 = SensorNoise(level="realistic", gps_corr_tau=1.0, seed=55)
+        s2 = SensorNoise(level="realistic", gps_corr_tau=1.0, seed=55)
+        seq1 = [s1.step(0.1) for _ in range(30)]
+        seq2 = [s2.step(0.1) for _ in range(30)]
+        self.assertEqual(seq1, seq2)
+
+        # Stationary RMS matches configured sigma_pos and sigma_h
+        s_stat = SensorNoise(level="realistic", gps_corr_tau=1.0, seed=99)
+        samples = [s_stat.step(0.1) for _ in range(15000)]
+        dn = np.array([s.dn for s in samples])
+        dh = np.array([s.dh for s in samples])
+        self.assertAlmostEqual(float(np.std(dn)), s_stat.sigma_pos, delta=0.15 * s_stat.sigma_pos)
+        self.assertAlmostEqual(float(np.std(dh)), s_stat.sigma_h, delta=0.15 * s_stat.sigma_h)
+
+    def test_3d_pitch_lqr_tecs_climb_and_banked_turn(self) -> None:
+        lqr = LateralLQR()
+        tecs = TECSController(Ts=config.Ts)
+        act = ActuatorModel.from_config()
+        x = make_start_state((0.0, 0.0), "north", 0.0, config.Va_ref, config.thr0, h_init=50.0)
+        self.assertEqual(len(x), 11)
+
+        nsub = max(1, int(config.inner_loop_substeps))
+        dt = config.Ts / nsub
+        max_turn_drop = 0.0
+        for k in range(350):  # 35 s
+            t = k * config.Ts
+            mu_ref = math.radians(30.0) if t >= 2.0 else 0.0
+            h_ref = 50.0 if t < 12.0 else 70.0
+            thr_cmd, th_ref = tecs.step(h_ref, config.Va_ref, x[7], x[5], x[8], x[3])
+            for _ in range(nsub):
+                mu_e, thr_e, th_e = act.delay_commands_3d(mu_ref, thr_cmd, th_ref)
+                ail_a = act.step_aileron(lqr.step(mu_e, x[3], x[4]), dt)
+                elv_a = act.step_elevator(lqr.step_pitch(th_e, x[9], x[10], gamma=x[8]), dt)
+                x = rk4_step_long(
+                    x, ail_a, thr_e, dt, (0.0, 0.0),
+                    config.m_aircraft, config.k_drag, config.k_thrust, config.tau_thr,
+                    elevator_cmd=elv_a,
+                )
+            if 2.0 <= t < 12.0:
+                max_turn_drop = max(max_turn_drop, abs(x[7] - 50.0))
+
+        self.assertLess(max_turn_drop, 1.0, f"Excessive altitude drop in 30-deg turn: {max_turn_drop:.2f} m")
+        self.assertAlmostEqual(float(x[7]), 70.0, delta=2.0)
+        self.assertAlmostEqual(float(x[5]), config.Va_ref, delta=1.0)
 
 
 if __name__ == "__main__":

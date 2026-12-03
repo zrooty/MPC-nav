@@ -94,6 +94,32 @@ def make_static_plots(path, L1log: Dict[str, np.ndarray], MPClog: Dict[str, np.n
     plt.legend(); plt.grid(True)
     savefig_here("et_series_vs_time.png")
 
+    # --- Altitude & control surfaces (aileron / elevator)
+    if "h" in MPClog and "delta_a" in MPClog and "delta_e" in MPClog:
+        fig, axes = plt.subplots(3, 1, figsize=(8, 7), sharex=True)
+        alt_ref = float(getattr(config, "alt_ref", 50.0))
+        axes[0].axhline(alt_ref, ls="--", lw=1.0, color="tab:gray", label=f"ref {alt_ref:.0f} m")
+        axes[0].plot(t_arr, MPClog["h"], label="MPC", color="tab:orange", alpha=0.9)
+        axes[0].plot(t_arr, L1log["h"], label="L1", color="tab:green", alpha=0.8)
+        axes[0].plot(t_arr, PIDlog["h"], label="PID", color="tab:purple", alpha=0.8)
+        axes[0].set_ylabel("Altitude h [m]")
+        axes[0].legend(loc="upper right"); axes[0].grid(True, alpha=0.4)
+
+        axes[1].plot(t_arr, np.degrees(MPClog["delta_a"]), label="MPC", color="tab:orange", alpha=0.9)
+        axes[1].plot(t_arr, np.degrees(L1log["delta_a"]), label="L1", color="tab:green", alpha=0.75)
+        axes[1].plot(t_arr, np.degrees(PIDlog["delta_a"]), label="PID", color="tab:purple", alpha=0.75)
+        axes[1].set_ylabel("Aileron da [deg]")
+        axes[1].grid(True, alpha=0.4)
+
+        axes[2].plot(t_arr, np.degrees(MPClog["delta_e"]), label="MPC", color="tab:orange", alpha=0.9)
+        axes[2].plot(t_arr, np.degrees(L1log["delta_e"]), label="L1", color="tab:green", alpha=0.75)
+        axes[2].plot(t_arr, np.degrees(PIDlog["delta_e"]), label="PID", color="tab:purple", alpha=0.75)
+        axes[2].set_ylabel("Elevator de [deg]")
+        axes[2].set_xlabel("Time [s]")
+        axes[2].grid(True, alpha=0.4)
+        fig.tight_layout()
+        savefig_here("altitude_and_surfaces.png")
+
 
 # ----------------------------------------------------------------------
 # Animation helpers

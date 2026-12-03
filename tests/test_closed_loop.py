@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 
 from mpc_nav import config, simulation
+from mpc_nav.dynamics import stall_speed
 from mpc_nav.geometry import crosstrack_series
 
 
@@ -12,12 +13,19 @@ class TestClosedLoopSimulation(unittest.TestCase):
     def setUp(self) -> None:
         self._orig_cw = config.cw
         self._orig_T = config.T_end
+        self._orig_turb = config.turbulence_level
+        self._orig_noise = config.sensor_noise_level
 
     def tearDown(self) -> None:
         config.cw = self._orig_cw
         config.T_end = self._orig_T
+        config.turbulence_level = self._orig_turb
+        config.sensor_noise_level = self._orig_noise
 
     def test_cw_and_ccw_tracking_and_direction(self) -> None:
+        # Deterministic aero + actuator + delay verification in calm air
+        config.turbulence_level = "none"
+        config.sensor_noise_level = "none"
         config.T_end = 80.0
         ss_start = int(round(50.0 / config.Ts))   # last 30 s (>1 steady orbit)
 
@@ -28,7 +36,7 @@ class TestClosedLoopSimulation(unittest.TestCase):
                 L1, MPC, PI, PID, _, QP = simulation.simulate(
                     path, l1g, l1o, mpc, pi, pid, lqr
                 )
-                for name, log, rms_lim in (("L1", L1, 1.0), ("MPC", MPC, 0.2), ("PID", PID, 1.0)):
+                for name, log, rms_lim in (("L1", L1, 1.0), ("MPC", MPC, 0.3), ("PID", PID, 1.0)):
                     et = crosstrack_series(path, log["n"], log["e"])
                     ss_rms = float(np.sqrt(np.mean(et[ss_start:] ** 2)))
                     self.assertLess(ss_rms, rms_lim, f"cw={cw_flag} {name} SS RMS={ss_rms:.3f}")
@@ -53,6 +61,35 @@ class TestClosedLoopSimulation(unittest.TestCase):
                     1 for s in QP["status"] if s not in ("solved", "solved inaccurate")
                 )
                 self.assertLessEqual(fallbacks, 2, f"cw={cw_flag} QP fallbacks={fallbacks}")
+
+    def test_realistic_default_scenario_stability(self) -> None:
+        # Runs with the default realistic fixed-wing scenario:
+        # induced drag, prop thrust, q-scaled roll, servo lag, command delay,
+        # light Dryden turbulence, and realistic GPS/AHRS/pitot sensor noise.
+        config.T_end = 80.0
+        config.cw = True
+        ss_start = int(round(45.0 / config.Ts))
+
+        path, l1g, l1o, mpc, pi, pid, lqr = simulation.build_controllers()
+        L1, MPC, _, PID, _, QP = simulation.simulate(path, l1g, l1o, mpc, pi, pid, lqr)
+
+        for name, log, rms_lim in (("MPC", MPC, 3.5), ("L1", L1, 4.5), ("PID", PID, 4.5)):
+            et = crosstrack_series(path, log["n"], log["e"])
+            ss_rms = float(np.sqrt(np.mean(et[ss_start:] ** 2)))
+            self.assertLess(ss_rms, rms_lim, f"Realistic default {name} SS RMS={ss_rms:.2f} m")
+            # Stay safely above bank-adjusted stall speed throughout the flight
+            min_margin = float(np.min(log["V"] - np.array([stall_speed(m) for m in log["mu"]])))
+            self.assertGreater(min_margin, 5.0, f"{name} approached stall: margin={min_margin:.2f} m/s")
+            self.assertAlmostEqual(float(np.mean(log["V"])), config.Va_ref, delta=0.5)
+            # Altitude hold & active control surfaces under Dryden wz + baro/AHRS noise
+            eh_rms = float(np.sqrt(np.mean((log["h"] - config.alt_ref) ** 2)))
+            self.assertLess(eh_rms, 4.0, f"{name} altitude RMS too large: {eh_rms:.2f} m")
+            self.assertGreater(float(np.std(log["delta_e"])), 1e-4)
+            self.assertLessEqual(float(np.max(np.abs(np.degrees(log["delta_e"])))),
+                                 config.elevator_limit_deg + 1e-6)
+
+        fallbacks = sum(1 for s in QP["status"] if s not in ("solved", "solved inaccurate"))
+        self.assertLessEqual(fallbacks, 5, f"Realistic default QP fallbacks={fallbacks}")
 
 
 class TestMavlinkDriverSanity(unittest.TestCase):

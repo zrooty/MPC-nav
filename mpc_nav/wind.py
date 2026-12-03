@@ -17,12 +17,14 @@ DRYDEN_PRESETS: dict[str, tuple[float, float, float]] = {
 
 
 class TurbulenceSample(NamedTuple):
-    """One step of Dryden atmospheric turbulence."""
-    wn: float     # [m/s] North wind velocity gust
-    we: float     # [m/s] East wind velocity gust
-    p: float      # [rad/s] equivalent roll-rate gust p_turb
-    wdn: float    # [m/s^2] d(wn_turb)/dt (couples into airspeed)
-    wde: float    # [m/s^2] d(we_turb)/dt (couples into airspeed)
+    """One step of Dryden atmospheric turbulence (horizontal + vertical + roll)."""
+    wn: float        # [m/s] North wind velocity gust
+    we: float        # [m/s] East wind velocity gust
+    p: float         # [rad/s] equivalent roll-rate gust p_turb
+    wdn: float       # [m/s^2] d(wn_turb)/dt (couples into airspeed)
+    wde: float       # [m/s^2] d(we_turb)/dt (couples into airspeed)
+    wz: float = 0.0  # [m/s] vertical updraft(+)/downdraft(-) gust
+    wdz: float = 0.0 # [m/s^2] d(wz_turb)/dt
 
 
 class DrydenTurbulence:
@@ -80,33 +82,38 @@ class DrydenTurbulence:
         self._wn = 0.0
         self._we = 0.0
         self._p = 0.0
+        self._wz = 0.0
 
     def step(self, dt: float, Va: float) -> TurbulenceSample:
         """Advance Dryden filters by ``dt`` [s] at airspeed ``Va`` [m/s]."""
         if not self.enabled or dt <= 0.0:
-            self._wn = self._we = self._p = 0.0
-            return TurbulenceSample(0.0, 0.0, 0.0, 0.0, 0.0)
+            self._wn = self._we = self._p = self._wz = 0.0
+            return TurbulenceSample(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
         Va_eff = max(2.0, float(Va))
         tau_u = self.L_u / Va_eff
         tau_v = self.L_v / Va_eff
+        tau_w = self.L_w / Va_eff
         tau_p = (4.0 * self.wingspan_m) / (math.pi * Va_eff)
 
         au = math.exp(-dt / tau_u)
         av = math.exp(-dt / tau_v)
+        aw = math.exp(-dt / tau_w)
         ap = math.exp(-dt / tau_p)
 
-        z = self._rng.standard_normal(3)
+        z = self._rng.standard_normal(4)
         wn_new = au * self._wn + self.sigma_u * math.sqrt(max(0.0, 1.0 - au * au)) * float(z[0])
         we_new = av * self._we + self.sigma_v * math.sqrt(max(0.0, 1.0 - av * av)) * float(z[1])
         p_new = ap * self._p + self.sigma_p * math.sqrt(max(0.0, 1.0 - ap * ap)) * float(z[2])
+        wz_new = aw * self._wz + self.sigma_w * math.sqrt(max(0.0, 1.0 - aw * aw)) * float(z[3])
 
         # Clamp gust acceleration rate for numerical smoothness in airspeed coupling
         wdn = float(np.clip((wn_new - self._wn) / dt, -15.0, 15.0))
         wde = float(np.clip((we_new - self._we) / dt, -15.0, 15.0))
+        wdz = float(np.clip((wz_new - self._wz) / dt, -15.0, 15.0))
 
-        self._wn, self._we, self._p = wn_new, we_new, p_new
-        return TurbulenceSample(wn_new, we_new, p_new, wdn, wde)
+        self._wn, self._we, self._p, self._wz = wn_new, we_new, p_new, wz_new
+        return TurbulenceSample(wn_new, we_new, p_new, wdn, wde, wz_new, wdz)
 
 
 def wind_at(t: float, state: Tuple[float, float, float, float] | None = None) -> Tuple[float, float]:

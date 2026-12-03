@@ -69,14 +69,22 @@ initial state, in one time loop ([simulation.py](mpc_nav/simulation.py)):
 | x4 | PID (PI + radial-velocity damping) | [pid_loiter.py](mpc_nav/pid_loiter.py) | functional classical baseline |
 
 Shared pieces:
-- **Plant**: 7-state `[n, e, chi, mu, p, V, thr]` (N, E, airspeed heading, bank,
-  roll-rate, airspeed, throttle), integrated in [dynamics.py](mpc_nav/dynamics.py)
-  (`rk4_step_long`).
-- **Inner loop**: every outer controller outputs a **bank-angle command
-  `mu_ref`**; [lateral_lqr.py](mpc_nav/lateral_lqr.py) (`LateralLQR`) converts it
-  to aileron.
+- **Plant**: 11-state 3D `[n, e, chi, mu, p, V, thr, h, gamma, theta, q]`
+  (N, E, airspeed heading, bank, roll-rate, airspeed, throttle, altitude,
+  flight-path angle, pitch, pitch-rate), integrated in [dynamics.py](mpc_nav/dynamics.py)
+  (`rk4_step_long` + `ActuatorModel`) with 3D lift/drag polar, airspeed-dependent
+  propeller thrust, dynamic-pressure roll & pitch scaling, first-order rate-limited
+  aileron & elevator servos, and outer-loop command delay.
+- **Inner loop**: every outer lateral controller outputs a **bank-angle command
+  `mu_ref`** and [tecs.py](mpc_nav/tecs.py) (`TECSController`) outputs
+  `(thr_cmd, theta_ref)` for altitude & airspeed; [lateral_lqr.py](mpc_nav/lateral_lqr.py)
+  (`LateralLQR`) converts `mu_ref -> aileron` and `theta_ref -> elevator`.
 - **Wind & turbulence**: [wind.py](mpc_nav/wind.py) (`constant`/`rotating`/`gust`/etc.
-  plus MIL-F-8785C `DrydenTurbulence`: `none`/`light`/`moderate`/`severe`).
+  plus 3D MIL-F-8785C `DrydenTurbulence` with vertical `wz`: `none`/`light`/`moderate`/`severe`,
+  default `"light"`).
+- **Sensor noise**: [sensors.py](mpc_nav/sensors.py) (`SensorNoise`: paired AR(1)
+  GPS/baro error + white AHRS/gyro/pitot noise, `none`/`low`/`realistic`,
+  default `"realistic"`).
 - **Geometry**: [geometry.py](mpc_nav/geometry.py) (`CirclePath`, cross-track
   helpers, start-state).
 - **Outputs**: [metrics.py](mpc_nav/metrics.py) (CSVs **+ human-readable
@@ -102,11 +110,14 @@ CLI flags. Change behaviour there.
   The plant is integrated in `config.inner_loop_substeps` (=5) sub-steps of
   `Ts/5`, recomputing aileron each sub-step (`simulation._step_plant`).
 - **Operating point is `Va_ref = 21 m/s`.** Longitudinal parameters are sized
-  for a realistic 1.2 kg fixed-wing UAV (`k_drag=0.005`, `k_thrust=9.0 N`,
-  $L/D \approx 5.3$, $T/W \approx 0.76$, `thr0=0.245`, `Kp_thr=0.15`,
-  `Ki_thr=0.05`). Two MPC params are tied to this speed: `N_horizon=40` (shorter
-  overshoots capture on the R=90 m orbit) and `w_du=300` (smaller makes the bank
-  command rough).
+  for a realistic 1.2 kg fixed-wing UAV (`k_drag=0.005`, `k_drag_induced=46.0`,
+  `k_thrust=9.0 N`, `v_prop_max=45.0 m/s`, $L/D \approx 5.1$ at cruise / $11.3$
+  at 12 m/s, $T/W \approx 0.76$, `thr0=0.481`, `Kp_thr=0.28`, `Ki_thr=0.10`),
+  with dynamic-pressure roll scaling, 40 ms aileron servo lag (`tau_ail=0.04`),
+  40 ms command transport delay (`cmd_delay_s=0.04`), `turbulence_level="light"`,
+  and `sensor_noise_level="realistic"`. Two MPC params are tied to this speed:
+  `N_horizon=40` (shorter overshoots capture on the R=90 m orbit) and `w_du=300`
+  (smaller makes the bank command rough).
 - **PI is intentionally unstable** — kept as a documented negative baseline, not
   a bug to fix.
 - **Windows console is cp1252** — don't `print()` non-ASCII (λ, →, °). It raises

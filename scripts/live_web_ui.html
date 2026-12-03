@@ -66,13 +66,32 @@
   .header-stats {
     display: flex;
     align-items: center;
-    gap: 16px;
+    gap: 14px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-variant-numeric: tabular-nums;
     color: var(--muted);
     font-size: 12px;
+    white-space: nowrap;
   }
-  .header-stats strong { color: var(--text); }
+  .header-stats .stat-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .header-stats strong {
+    color: var(--text);
+    display: inline-block;
+    text-align: right;
+  }
+  #hdrTime  { width: 7.5ch; }
+  #hdrAlt   { width: 7.0ch; }
+  #hdrWind  { width: 8.5ch; }
+  #hdrOrbit { width: 10.5ch; text-align: left; }
   .qp-badge {
+    display: inline-block;
+    width: 31ch;
+    text-align: center;
+    white-space: pre;
     padding: 2px 8px;
     border-radius: 6px;
     font-weight: 600;
@@ -146,7 +165,7 @@
   }
   .charts-row {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 1fr 1fr 1fr;
     gap: 10px;
     min-height: 0;
   }
@@ -248,6 +267,7 @@
   /* Metrics table */
   table.metrics {
     width: 100%;
+    table-layout: fixed;
     border-collapse: collapse;
     font-variant-numeric: tabular-nums;
     font-size: 11.5px;
@@ -259,13 +279,18 @@
     padding: 3px 4px;
     border-bottom: 1px solid var(--border);
   }
-  table.metrics th:first-child { text-align: left; }
+  table.metrics th:first-child { text-align: left; width: 58px; }
   table.metrics td {
     text-align: right;
     padding: 4px 4px;
     border-bottom: 1px solid rgba(36, 50, 74, 0.5);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
-  table.metrics td:first-child { text-align: left; font-weight: 600; }
+  table.metrics td:first-child {
+    text-align: left;
+    font-weight: 600;
+    font-family: inherit;
+  }
   .dot {
     display: inline-block;
     width: 8px;
@@ -329,9 +354,10 @@
       <span class="pill">LIVE NED SIMULATOR</span>
     </div>
     <div class="header-stats">
-      <span>t = <strong id="hdrTime">0.0 s</strong></span>
-      <span>Wind = <strong id="hdrWind">4.0 m/s</strong></span>
-      <span>Orbit = <strong id="hdrOrbit">R=90m CW</strong></span>
+      <span class="stat-item"><span>t =</span><strong id="hdrTime">0.0 s</strong></span>
+      <span class="stat-item"><span>Alt =</span><strong id="hdrAlt">50.0 m</strong></span>
+      <span class="stat-item"><span>Wind =</span><strong id="hdrWind">4.0 m/s</strong></span>
+      <span class="stat-item"><span>Orbit =</span><strong id="hdrOrbit">R=90m CW</strong></span>
       <span id="hdrQp" class="qp-badge">QP: ready</span>
     </div>
   </header>
@@ -362,8 +388,15 @@
       </div>
       <div class="card chart-card">
         <div class="chart-title">
+          <span>Altitude h [m]</span>
+          <span id="altRefLbl" style="color:#64748b">ref 50 m</span>
+        </div>
+        <canvas id="altCanvas"></canvas>
+      </div>
+      <div class="card chart-card">
+        <div class="chart-title">
           <span>Bank Angle μ [deg]</span>
-          <span id="bankLimLbl" style="color:#64748b">±35° limit</span>
+          <span id="bankLimLbl" style="color:#64748b">±45° limit</span>
         </div>
         <canvas id="muCanvas"></canvas>
       </div>
@@ -395,7 +428,7 @@
       <div class="sec-title"><span>Live Metrics</span></div>
       <table class="metrics">
         <thead>
-          <tr><th>Ctrl</th><th>e_t [m]</th><th>RMS [m]</th><th>μ [°]</th><th>Vg</th></tr>
+          <tr><th>Ctrl</th><th>e_t</th><th>RMS</th><th>h [m]</th><th>δa°</th><th>δe°</th></tr>
         </thead>
         <tbody id="metricsBody"></tbody>
       </table>
@@ -422,6 +455,18 @@
       <div class="ctrl">
         <div class="ctrl-head"><span>Radius R</span><span id="valR">90 m</span></div>
         <input type="range" id="slR" min="45" max="200" step="5" value="90" />
+      </div>
+      <div class="ctrl" style="margin-top:6px">
+        <div class="ctrl-head"><span>Target Altitude (TECS)</span><span id="valAlt">50 m</span></div>
+        <input type="range" id="slAlt" min="20" max="150" step="5" value="50" />
+      </div>
+      <div class="ctrl" style="margin-top:6px">
+        <div class="ctrl-head"><span>Bank Limit μ_max</span><span id="valBankLim">45°</span></div>
+        <input type="range" id="slBankLim" min="20" max="60" step="5" value="45" />
+      </div>
+      <div class="ctrl" style="margin-top:6px">
+        <div class="ctrl-head"><span>MPC Slew Limit</span><span id="valSlewLim">30 °/s</span></div>
+        <input type="range" id="slSlewLim" min="10" max="80" step="5" value="30" />
       </div>
       <div class="seg" id="dirSeg">
         <button data-cw="true" class="active">CW (+Right)</button>
@@ -452,6 +497,14 @@
           <button data-turb="light">Light</button>
           <button data-turb="moderate">Mod</button>
           <button data-turb="severe">Severe</button>
+        </div>
+      </div>
+      <div class="ctrl" style="margin-top:8px">
+        <div class="ctrl-head"><span>Sensor Noise (GPS/IMU/Pitot)</span><span id="valNoise">realistic</span></div>
+        <div class="seg" id="noiseSeg" style="margin-top:3px">
+          <button data-noise="none">Off</button>
+          <button data-noise="low">Low</button>
+          <button data-noise="realistic" class="active">Realistic</button>
         </div>
       </div>
       <button id="btnGust" class="gust">Inject Wind Gust (+6 m/s, 3 s)</button>
@@ -487,9 +540,11 @@
   let camE = 0, camN = 0, viewHalfSpan = 175; // meters half-span on map
   let pollBusy = false;
   let uiSynced = false;
+  let dispWn = null, dispWe = null; // smoothed wind vector for calm map arrows
 
   const mapCanvas = document.getElementById("mapCanvas");
   const etCanvas  = document.getElementById("etCanvas");
+  const altCanvas = document.getElementById("altCanvas");
   const muCanvas  = document.getElementById("muCanvas");
 
   async function sendControl(payload) {
@@ -523,6 +578,9 @@
   function syncSlidersFromState() {
     if (!state) return;
     document.getElementById("slR").value = state.circle.r;
+    document.getElementById("slAlt").value = state.alt_ref;
+    document.getElementById("slBankLim").value = state.bank_limit_deg;
+    document.getElementById("slSlewLim").value = state.slew_limit_deg_s;
     document.getElementById("slWSpd").value = state.wind.base_speed;
     document.getElementById("slWDir").value = state.wind.dir_deg;
     document.getElementById("slWet").value = state.mpc_weights.w_et;
@@ -537,11 +595,16 @@
   function updateDOM() {
     if (!state) return;
     document.getElementById("hdrTime").textContent = `${state.t.toFixed(1)} s`;
+    const mpcAlt = state.uavs.mpc ? state.uavs.mpc.h : state.alt_ref;
+    document.getElementById("hdrAlt").textContent = `${mpcAlt.toFixed(1)} m`;
     document.getElementById("hdrWind").textContent = `${state.wind.speed.toFixed(1)} m/s`;
     document.getElementById("hdrOrbit").textContent = `R=${state.circle.r.toFixed(0)}m ${state.circle.cw ? "CW" : "CCW"}`;
 
     const qpEl = document.getElementById("hdrQp");
-    qpEl.textContent = `QP: ${state.qp.status} (${state.qp.solve_ms.toFixed(1)} ms, ${state.qp.iter} it)`;
+    const qpStatus = state.qp.status === "solved inaccurate" ? "inacc." : state.qp.status;
+    const msStr = state.qp.solve_ms.toFixed(1).padStart(5, " ");
+    const itStr = String(state.qp.iter).padStart(3, " ");
+    qpEl.textContent = `QP: ${qpStatus.padEnd(6, " ")} (${msStr} ms, ${itStr} it)`;
     qpEl.classList.toggle("warn", state.qp.status !== "solved" && state.qp.status !== "ready");
 
     const turbLbl = state.wind.turbulence_level && state.wind.turbulence_level !== "none"
@@ -550,6 +613,7 @@
       `Wind: ${state.wind.speed.toFixed(1)} m/s (${state.wind.mode}${turbLbl}${state.wind.gust_active ? " +GUST" : ""})`;
     document.getElementById("ovCenter").textContent =
       `Center: (N=${state.circle.cn.toFixed(0)}, E=${state.circle.ce.toFixed(0)}) m | R=${state.circle.r.toFixed(0)} m`;
+    document.getElementById("altRefLbl").textContent = `ref ${state.alt_ref.toFixed(0)} m`;
     document.getElementById("bankLimLbl").textContent = `±${state.bank_limit_deg.toFixed(0)}° limit`;
 
     const btnPlay = document.getElementById("btnPlay");
@@ -575,17 +639,25 @@
       state.wind.turbulence_level === "none"
         ? "off"
         : `${state.wind.turbulence_level} (${state.wind.turb_gust_mps.toFixed(1)} m/s)`;
+    const noiseLvl = state.sensor_noise_level || "none";
+    document.querySelectorAll("#noiseSeg button").forEach(b => {
+      b.classList.toggle("active", b.dataset.noise === noiseLvl);
+    });
+    document.getElementById("valNoise").textContent = noiseLvl === "none" ? "off" : noiseLvl;
     document.getElementById("btnGust").classList.toggle("firing", state.wind.gust_active);
 
     // Slider labels
     document.getElementById("valR").textContent = `${state.circle.r.toFixed(0)} m`;
+    document.getElementById("valAlt").textContent = `${state.alt_ref.toFixed(0)} m`;
+    document.getElementById("valBankLim").textContent = `${state.bank_limit_deg.toFixed(0)}°`;
+    document.getElementById("valSlewLim").textContent = `${state.slew_limit_deg_s.toFixed(0)} °/s`;
     document.getElementById("valWSpd").textContent = `${state.wind.base_speed.toFixed(1)} m/s`;
     document.getElementById("valWDir").textContent = `${state.wind.dir_deg.toFixed(0)}°`;
     document.getElementById("valWet").textContent = state.mpc_weights.w_et.toFixed(1);
     document.getElementById("valWechi").textContent = state.mpc_weights.w_echi.toFixed(1);
     document.getElementById("valWdu").textContent = state.mpc_weights.w_du.toFixed(0);
 
-    // Metrics rows
+    // Metrics rows (e_t, RMS, altitude h, aileron da, elevator de)
     const tbody = document.getElementById("metricsBody");
     let html = "";
     for (const k of ORDER) {
@@ -593,10 +665,11 @@
       if (!u.enabled) continue;
       html += `<tr>
         <td><span class="dot" style="background:${COLORS[k]}"></span>${LABELS[k]}</td>
-        <td>${u.et >= 0 ? "+" : ""}${u.et.toFixed(2)}</td>
-        <td><strong>${u.rms.toFixed(2)}</strong></td>
-        <td>${u.mu_deg >= 0 ? "+" : ""}${u.mu_deg.toFixed(1)}</td>
-        <td>${u.vg.toFixed(1)}</td>
+        <td>${u.et >= 0 ? "+" : ""}${u.et.toFixed(1)}</td>
+        <td><strong>${u.rms.toFixed(1)}</strong></td>
+        <td>${u.h.toFixed(1)}</td>
+        <td>${u.da_deg >= 0 ? "+" : ""}${u.da_deg.toFixed(1)}</td>
+        <td>${u.de_deg >= 0 ? "+" : ""}${u.de_deg.toFixed(1)}</td>
       </tr>`;
     }
     tbody.innerHTML = html;
@@ -684,21 +757,29 @@
 
     if (!state) return;
 
-    // Animated ambient wind arrows across map
-    const wn = state.wind.wn, we = state.wind.we, wspd = state.wind.speed;
-    if (wspd > 0.2) {
-      const ang = Math.atan2(we, wn); // NED: 0 = North (-y), +pi/2 = East (+x)
-      const len = Math.min(34, 8 + wspd * 2.4);
-      const drift = ((tsMs * 0.015 * wspd) % 90);
+    // Stationary, gently smoothed ambient wind arrows at fixed grid points
+    // (no scrolling/teleporting drift animation and no turbulence jitter).
+    if (dispWn === null || dispWe === null) {
+      dispWn = state.wind.wn;
+      dispWe = state.wind.we;
+    } else {
+      const alphaW = 0.08;
+      dispWn += alphaW * (state.wind.wn - dispWn);
+      dispWe += alphaW * (state.wind.we - dispWe);
+    }
+    const wspdDisp = Math.hypot(dispWn, dispWe);
+    if (wspdDisp > 0.2) {
+      const ang = Math.atan2(dispWe, dispWn); // NED: 0 = North (-y), +pi/2 = East (+x)
+      const len = Math.min(28, 8 + wspdDisp * 2.0);
+      const half = len * 0.5;
       ctx.strokeStyle = state.wind.gust_active ? "rgba(250,204,21,0.34)" : "rgba(56,189,248,0.22)";
       ctx.lineWidth = 1.3;
       const dx = Math.sin(ang), dy = -Math.cos(ang);
-      for (let gx = 45; gx < w; gx += 90) {
-        for (let gy = 45; gy < h; gy += 90) {
-          const px = (gx + dx * drift + w) % w;
-          const py = (gy + dy * drift + h) % h;
-          const ex = px + dx * len, ey = py + dy * len;
-          ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(ex, ey); ctx.stroke();
+      for (let gx = 60; gx < w; gx += 120) {
+        for (let gy = 60; gy < h; gy += 120) {
+          const sx = gx - dx * half, sy = gy - dy * half;
+          const ex = gx + dx * half, ey = gy + dy * half;
+          ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(ex, ey); ctx.stroke();
           // arrowhead
           ctx.beginPath();
           ctx.moveTo(ex, ey);
@@ -751,20 +832,31 @@
     }
     ctx.restore();
 
-    // Trails
+    // Trails (short fading tail so loops don't pile up)
+    const TRAIL_BANDS = 8;
     for (const k of ["pi", "pid", "l1", "mpc"]) {
       const u = state.uavs[k];
-      if (!u.enabled || u.trail.length < 2) continue;
+      const nPts = u.trail.length;
+      if (!u.enabled || nPts < 2) continue;
       ctx.save();
       ctx.strokeStyle = COLORS[k];
-      ctx.globalAlpha = k === "mpc" ? 0.92 : 0.72;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      const baseAlpha = k === "mpc" ? 0.92 : 0.72;
       ctx.lineWidth = k === "mpc" ? 2.3 : 1.7;
-      ctx.beginPath();
-      for (let i = 0; i < u.trail.length; i++) {
-        const [sx, sy] = toScreen(u.trail[i][0], u.trail[i][1]);
-        if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+      for (let b = 0; b < TRAIL_BANDS; b++) {
+        const i0 = Math.floor((b * (nPts - 1)) / TRAIL_BANDS);
+        const i1 = Math.floor(((b + 1) * (nPts - 1)) / TRAIL_BANDS);
+        if (i1 <= i0) continue;
+        const frac = (b + 1) / TRAIL_BANDS;
+        ctx.globalAlpha = baseAlpha * (0.10 + 0.90 * frac * frac);
+        ctx.beginPath();
+        for (let i = i0; i <= i1; i++) {
+          const [sx, sy] = toScreen(u.trail[i][0], u.trail[i][1]);
+          if (i === i0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
       }
-      ctx.stroke();
       ctx.restore();
     }
 
@@ -830,6 +922,21 @@
       }
       const span = Math.max(10, Math.max(Math.abs(lo), Math.abs(hi)) * 1.15);
       yMin = -span; yMax = span;
+    } else if (opts.autoRange !== undefined) {
+      const refVal = opts.refLine !== undefined ? opts.refLine : 50;
+      let lo = refVal - 8, hi = refVal + 8;
+      for (const k of ["mpc", "l1", "pid"]) {
+        if (!state.uavs[k].enabled) continue;
+        for (const v of seriesMap[k]) {
+          if (v !== null && Number.isFinite(v)) {
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+          }
+        }
+      }
+      const pad = Math.max(4, (hi - lo) * 0.15);
+      yMin = Math.floor(lo - pad);
+      yMax = Math.ceil(hi + pad);
     }
 
     const toY = v => padT + ph * (1 - (v - yMin) / Math.max(1e-6, yMax - yMin));
@@ -840,6 +947,14 @@
       const y1 = toY(opts.band), y2 = toY(-opts.band);
       ctx.fillStyle = "rgba(34, 197, 94, 0.08)";
       ctx.fillRect(padL, y1, pw, y2 - y1);
+    }
+    // Optional target reference line (e.g. altitude ref)
+    if (opts.refLine !== undefined) {
+      const yr = toY(opts.refLine);
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.65)";
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath(); ctx.moveTo(padL, yr); ctx.lineTo(padL + pw, yr); ctx.stroke();
+      ctx.setLineDash([]);
     }
     // Optional hard limits
     if (opts.limit) {
@@ -852,13 +967,14 @@
       ctx.setLineDash([]);
     }
 
-    // Zero line + y-ticks
+    // Zero / midpoint line + y-ticks
     ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
     ctx.lineWidth = 1;
     ctx.font = "10px monospace";
     ctx.fillStyle = "#8fa3bf";
     ctx.textAlign = "right";
-    for (const v of [yMax, 0, yMin]) {
+    const midTick = opts.refLine !== undefined ? opts.refLine : 0;
+    for (const v of [yMax, midTick, yMin]) {
       const y = toY(v);
       ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
       ctx.fillText(v.toFixed(0), padL - 4, y + 3);
@@ -893,6 +1009,9 @@
     drawMap(tsMs);
     if (state) {
       drawChart(etCanvas, state.charts.et, { autoScale: true, band: 5 });
+      if (state.charts.h) {
+        drawChart(altCanvas, state.charts.h, { autoRange: true, refLine: state.alt_ref });
+      }
       const lim = state.bank_limit_deg;
       drawChart(muCanvas, state.charts.mu, { yMin: -(lim + 6), yMax: lim + 6, limit: lim });
     }
@@ -933,6 +1052,9 @@
   document.querySelectorAll("#turbSeg button").forEach(b => {
     b.onclick = () => sendControl({ turbulence_level: b.dataset.turb });
   });
+  document.querySelectorAll("#noiseSeg button").forEach(b => {
+    b.onclick = () => sendControl({ sensor_noise_level: b.dataset.noise });
+  });
 
   const bindSlider = (id, key) => {
     const el = document.getElementById(id);
@@ -940,6 +1062,9 @@
     el.addEventListener("input", () => send(el.value));
   };
   bindSlider("slR", "circle_R");
+  bindSlider("slAlt", "alt_ref");
+  bindSlider("slBankLim", "bank_limit_deg");
+  bindSlider("slSlewLim", "slew_limit_deg_s");
   bindSlider("slWSpd", "wind_speed");
   bindSlider("slWDir", "wind_dir_deg");
   bindSlider("slWet", "w_et");

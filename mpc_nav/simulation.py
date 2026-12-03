@@ -7,8 +7,10 @@ import numpy as np
 from . import config
 from .geometry import CirclePath, make_start_state, orbit_metrics
 from .wind import DrydenTurbulence, wind_at
-from .dynamics import rk4_step_long
+from .sensors import SensorNoise
+from .dynamics import ActuatorModel, rk4_step_long
 from .lateral_lqr import LateralLQR
+from .tecs import TECSController
 from .l1_loiter import L1Loiter
 from .ltv_mpc import LTVMPC_OSQP, MPCWeights
 from .pi_loiter import PILoiter
@@ -50,22 +52,56 @@ def build_controllers() -> Tuple[CirclePath, L1Loiter, L1Loiter, LTVMPC_OSQP,
 def _step_plant(x: np.ndarray, mu_ref: float, thr_cmd: float,
                 lateral_lqr: LateralLQR, wk: Tuple[float, float],
                 p_turb: float = 0.0,
-                wind_dot: Tuple[float, float] = (0.0, 0.0)) -> np.ndarray:
-    """Advance the 7-state plant one outer step (config.Ts).
+                wind_dot: Tuple[float, float] = (0.0, 0.0),
+                actuator: ActuatorModel | None = None,
+                imu_noise: Tuple[float, ...] = (0.0, 0.0),
+                theta_ref: float | None = None,
+                wz: float = 0.0,
+                wdz: float = 0.0) -> np.ndarray:
+    """Advance the 7- or 11-state plant one outer step (config.Ts).
 
     Integrates the plant in ``config.inner_loop_substeps`` sub-steps,
-    recomputing the LQR aileron each sub-step so the roll inner loop is
-    sampled fast enough to track accurately without numerical bias/ripple.
-    The outer bank reference ``mu_ref`` and ``thr_cmd`` are held over the step.
+    recomputing the roll (aileron) and pitch (elevator) LQR commands each
+    sub-step and optionally applying command transport delay, first-order
+    rate-limited servo lag, and AHRS/gyro measurement noise.
     """
     nsub = max(1, int(config.inner_loop_substeps))
     dt = config.Ts / nsub
+    dmu = float(imu_noise[0]) if len(imu_noise) > 0 else 0.0
+    dp = float(imu_noise[1]) if len(imu_noise) > 1 else 0.0
+    dgam = float(imu_noise[2]) if len(imu_noise) > 2 else 0.0
+    dth = float(imu_noise[3]) if len(imu_noise) > 3 else 0.0
+    dq = float(imu_noise[4]) if len(imu_noise) > 4 else 0.0
+    use_3d = (theta_ref is not None and len(x) >= 11)
+
     for _ in range(nsub):
-        aileron_cmd = lateral_lqr.step(mu_ref, x[3], x[4])
-        x = rk4_step_long(x, aileron_cmd, thr_cmd, dt, wk,
-                          config.m_aircraft, config.k_drag,
-                          config.k_thrust, config.tau_thr,
-                          p_turb=p_turb, wind_dot=wind_dot)
+        if use_3d:
+            if actuator is not None:
+                mu_eff, thr_eff, th_eff = actuator.delay_commands_3d(mu_ref, thr_cmd, theta_ref)
+            else:
+                mu_eff, thr_eff, th_eff = mu_ref, thr_cmd, theta_ref
+            aileron_cmd = lateral_lqr.step(mu_eff, x[3] + dmu, x[4] + dp)
+            elev_cmd = lateral_lqr.step_pitch(
+                th_eff, x[9] + dth, x[10] + dq, gamma=x[8] + dgam
+            )
+            ail_actual = actuator.step_aileron(aileron_cmd, dt) if actuator is not None else aileron_cmd
+            elev_actual = actuator.step_elevator(elev_cmd, dt) if actuator is not None else elev_cmd
+            x = rk4_step_long(x, ail_actual, thr_eff, dt, wk,
+                              config.m_aircraft, config.k_drag,
+                              config.k_thrust, config.tau_thr,
+                              p_turb=p_turb, wind_dot=wind_dot,
+                              elevator_cmd=elev_actual, wz=wz, wdz=wdz)
+        else:
+            if actuator is not None:
+                mu_eff, thr_eff = actuator.delay_commands(mu_ref, thr_cmd)
+            else:
+                mu_eff, thr_eff = mu_ref, thr_cmd
+            aileron_cmd = lateral_lqr.step(mu_eff, x[3] + dmu, x[4] + dp)
+            ail_actual = actuator.step_aileron(aileron_cmd, dt) if actuator is not None else aileron_cmd
+            x = rk4_step_long(x, ail_actual, thr_eff, dt, wk,
+                              config.m_aircraft, config.k_drag,
+                              config.k_thrust, config.tau_thr,
+                              p_turb=p_turb, wind_dot=wind_dot)
     return x
 
 
@@ -127,10 +163,14 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
                         Dict[str, list], Dict[str, list]]:
     steps = int(config.T_end / config.Ts)
 
-    L1log = {k: [] for k in ("n", "e", "chi", "mu", "p", "V", "thr", "u_cmd")}
-    MPClog = {k: [] for k in ("n", "e", "chi", "mu", "p", "V", "thr", "u_cmd")}
-    PIlog = {k: [] for k in ("n", "e", "chi", "mu", "p", "V", "thr", "u_cmd")}
-    PIDlog = {k: [] for k in ("n", "e", "chi", "mu", "p", "V", "thr", "u_cmd")}
+    log_keys = (
+        "n", "e", "chi", "mu", "p", "V", "thr", "u_cmd",
+        "h", "gamma", "theta", "q", "theta_cmd", "delta_a", "delta_e",
+    )
+    L1log = {k: [] for k in log_keys}
+    MPClog = {k: [] for k in log_keys}
+    PIlog = {k: [] for k in log_keys}
+    PIDlog = {k: [] for k in log_keys}
     HYBlog = {"t": [], "mode": [], "blend": [], "rerr": [], "echi_deg": []}
     QPlog = {"iter": [], "obj": [], "status": []}
 
@@ -140,10 +180,10 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
     x3 = x1.copy()
     x4 = x1.copy()
     u_prev = float(config.start_bank)
-    integ1 = 0.0
-    integ2 = 0.0
-    integ3 = 0.0
-    integ4 = 0.0
+    tecs1 = TECSController(Ts=config.Ts)
+    tecs2 = TECSController(Ts=config.Ts)
+    tecs3 = TECSController(Ts=config.Ts)
+    tecs4 = TECSController(Ts=config.Ts)
 
     mode = "CAPTURE_L1" if config.use_hybrid_l1_mpc else "MPC_TRACK"
     ok_cnt = 0
@@ -151,6 +191,11 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
     blend_rate = config.Ts / max(config.Ts, float(config.blend_seconds))
 
     turb = DrydenTurbulence.from_config()
+    sensors = SensorNoise.from_config()
+    act1 = ActuatorModel.from_config()
+    act2 = ActuatorModel.from_config()
+    act3 = ActuatorModel.from_config()
+    act4 = ActuatorModel.from_config()
     alpha_w = 1.0 - math.exp(-config.Ts / max(config.Ts, float(getattr(config, "wind_est_tau", 1.5))))
     w_est1 = wind_at(0.0, state=x1)
     w_est2 = wind_at(0.0, state=x2)
@@ -161,6 +206,8 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
         t = k * config.Ts
         ts = turb.step(config.Ts, config.Va_ref)
         wdot = (ts.wdn, ts.wde)
+        ns = sensors.step(config.Ts)
+        imu_n = (ns.dmu, ns.dp, ns.dgamma, ns.dtheta, ns.dq)
 
         wm1 = wind_at(t, state=x1)
         wm2 = wind_at(t, state=x2)
@@ -187,18 +234,25 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
         else:
             wc1, wc2, wc3, wc4 = wk1, wk2, wk3, wk4
 
-        # ---- Throttle PI for all plants
-        thr_cmd1, integ1 = _throttle_step(x1[5], integ1)
-        thr_cmd2, integ2 = _throttle_step(x2[5], integ2)
-        thr_cmd3, integ3 = _throttle_step(x3[5], integ3)
-        thr_cmd4, integ4 = _throttle_step(x4[5], integ4)
+        # ---- Measured states seen by outer controllers (paired noise across plants)
+        x1_m = sensors.corrupt(x1, ns)
+        x2_m = sensors.corrupt(x2, ns)
+        x3_m = sensors.corrupt(x3, ns)
+        x4_m = sensors.corrupt(x4, ns)
 
-        # ---- Bank commands (using controller wind estimate wc*)
-        u1 = l1_green.command(x1, path, config.Va_ref, wc1)
-        uL1_cap = l1_orange.command(x2, path, config.Va_ref, wc2)
-        uMPC, qpinfo = mpc.step(x2[:mpc.nx], wc2, u_prev, V_meas=x2[5])
-        u3 = pi.command(x3, path, config.Va_ref, wc3)
-        u4 = pid.command(x4, path, config.Va_ref, wc4)
+        # ---- Longitudinal TECS (altitude + airspeed -> throttle + pitch target)
+        alt_ref = float(getattr(config, "alt_ref", 50.0))
+        thr_cmd1, th_ref1 = tecs1.step(alt_ref, config.Va_ref, x1_m[7], x1_m[5], x1_m[8], x1_m[3])
+        thr_cmd2, th_ref2 = tecs2.step(alt_ref, config.Va_ref, x2_m[7], x2_m[5], x2_m[8], x2_m[3])
+        thr_cmd3, th_ref3 = tecs3.step(alt_ref, config.Va_ref, x3_m[7], x3_m[5], x3_m[8], x3_m[3])
+        thr_cmd4, th_ref4 = tecs4.step(alt_ref, config.Va_ref, x4_m[7], x4_m[5], x4_m[8], x4_m[3])
+
+        # ---- Bank commands (using measured states & controller wind estimate wc*)
+        u1 = l1_green.command(x1_m, path, config.Va_ref, wc1)
+        uL1_cap = l1_orange.command(x2_m, path, config.Va_ref, wc2)
+        uMPC, qpinfo = mpc.step(x2_m[:mpc.nx], wc2, u_prev, V_meas=x2_m[5])
+        u3 = pi.command(x3_m, path, config.Va_ref, wc3)
+        u4 = pid.command(x4_m, path, config.Va_ref, wc4)
 
         QPlog["iter"].append(qpinfo.get("iter", np.nan))
         QPlog["obj"].append(qpinfo.get("obj", np.nan))
@@ -207,7 +261,7 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
         # ---- Hybrid L1 -> MPC
         if config.use_hybrid_l1_mpc:
             mode, ok_cnt, blend, rerr, echi = _hybrid_update(
-                x2, mode, ok_cnt, blend, blend_rate, wc2)
+                x2_m, mode, ok_cnt, blend, blend_rate, wc2)
             u2 = (1.0 - blend) * uL1_cap + blend * uMPC
         else:
             rerr = 0.0
@@ -219,20 +273,36 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
         else:
             u2_applied = u2
 
-        # ---- 7-state plant integration with sub-stepped LQR inner loop
-        #      (plant feels true wind wk* + roll turbulence + airspeed gust rate)
-        x1 = _step_plant(x1, u1, thr_cmd1, lateral_lqr, wk1, p_turb=ts.p, wind_dot=wdot)
-        x2 = _step_plant(x2, u2_applied, thr_cmd2, lateral_lqr, wk2, p_turb=ts.p, wind_dot=wdot)
-        x3 = _step_plant(x3, u3, thr_cmd3, lateral_lqr, wk3, p_turb=ts.p, wind_dot=wdot)
-        x4 = _step_plant(x4, u4, thr_cmd4, lateral_lqr, wk4, p_turb=ts.p, wind_dot=wdot)
+        # ---- 11-state 3D plant integration (roll+pitch LQR, aileron+elevator servos,
+        #      command delay, 3D aero, and horizontal+vertical Dryden gusts)
+        x1 = _step_plant(x1, u1, thr_cmd1, lateral_lqr, wk1, p_turb=ts.p,
+                         wind_dot=wdot, actuator=act1, imu_noise=imu_n,
+                         theta_ref=th_ref1, wz=ts.wz, wdz=ts.wdz)
+        x2 = _step_plant(x2, u2_applied, thr_cmd2, lateral_lqr, wk2, p_turb=ts.p,
+                         wind_dot=wdot, actuator=act2, imu_noise=imu_n,
+                         theta_ref=th_ref2, wz=ts.wz, wdz=ts.wdz)
+        x3 = _step_plant(x3, u3, thr_cmd3, lateral_lqr, wk3, p_turb=ts.p,
+                         wind_dot=wdot, actuator=act3, imu_noise=imu_n,
+                         theta_ref=th_ref3, wz=ts.wz, wdz=ts.wdz)
+        x4 = _step_plant(x4, u4, thr_cmd4, lateral_lqr, wk4, p_turb=ts.p,
+                         wind_dot=wdot, actuator=act4, imu_noise=imu_n,
+                         theta_ref=th_ref4, wz=ts.wz, wdz=ts.wdz)
 
         # ---- Logging
-        for log, xk, uk in ((L1log, x1, u1), (MPClog, x2, u2_applied),
-                            (PIlog, x3, u3), (PIDlog, x4, u4)):
+        for log, xk, uk, thk, act in (
+            (L1log, x1, u1, th_ref1, act1),
+            (MPClog, x2, u2_applied, th_ref2, act2),
+            (PIlog, x3, u3, th_ref3, act3),
+            (PIDlog, x4, u4, th_ref4, act4),
+        ):
             log["n"].append(xk[0]); log["e"].append(xk[1]); log["chi"].append(xk[2])
             log["mu"].append(xk[3]); log["p"].append(xk[4])
             log["V"].append(xk[5]); log["thr"].append(xk[6])
             log["u_cmd"].append(uk)
+            log["h"].append(xk[7]); log["gamma"].append(xk[8])
+            log["theta"].append(xk[9]); log["q"].append(xk[10])
+            log["theta_cmd"].append(thk)
+            log["delta_a"].append(act.delta_a); log["delta_e"].append(act.delta_e)
         HYBlog["t"].append(t)
         HYBlog["mode"].append(mode)
         HYBlog["blend"].append(blend)
