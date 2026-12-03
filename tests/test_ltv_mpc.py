@@ -119,9 +119,9 @@ class TestLTVMPCMath(unittest.TestCase):
         self.assertLess(max_drop, 1e-12)
 
     def test_high_bank_weights_have_zero_ss_radial_bias(self) -> None:
-        orig_w_mu, orig_w_u, orig_T, orig_cw, orig_turb, orig_noise = (
+        orig_w_mu, orig_w_u, orig_T, orig_cw, orig_turb, orig_noise, orig_rl = (
             config.w_mu, config.w_u, config.T_end, config.cw,
-            config.turbulence_level, config.sensor_noise_level,
+            config.turbulence_level, config.sensor_noise_level, config.use_rl_mpc_tuner,
         )
         try:
             config.cw = True
@@ -130,6 +130,7 @@ class TestLTVMPCMath(unittest.TestCase):
             config.T_end = 60.0
             config.turbulence_level = "none"
             config.sensor_noise_level = "none"
+            config.use_rl_mpc_tuner = False
             path, l1g, l1o, mpc_sim, pi, pid, lqr_sim = simulation.build_controllers()
             _, MPC, _, _, _, _ = simulation.simulate(
                 path, l1g, l1o, mpc_sim, pi, pid, lqr_sim
@@ -139,8 +140,8 @@ class TestLTVMPCMath(unittest.TestCase):
             self.assertLess(abs(ss_mean), 0.1, f"Steady-state radial bias={ss_mean:.3f} m")
         finally:
             (config.w_mu, config.w_u, config.T_end, config.cw,
-             config.turbulence_level, config.sensor_noise_level) = (
-                orig_w_mu, orig_w_u, orig_T, orig_cw, orig_turb, orig_noise
+             config.turbulence_level, config.sensor_noise_level, config.use_rl_mpc_tuner) = (
+                orig_w_mu, orig_w_u, orig_T, orig_cw, orig_turb, orig_noise, orig_rl
             )
 
     def test_mid_flight_cw_ccw_reversal(self) -> None:

@@ -160,9 +160,12 @@ w_mu_Term      = 4.0          # terminal penalty on (mu_N - mu_ss)^2
 use_cmd_filter = False        # keep False to assess controller behaviour
 alpha_cmd      = 0.30
 
-# --------------- Speed-aware Δu scaling (optional) -------------------
-use_w_du_scaling = False
-Va_nominal       = Va_ref
+# --------------- Speed-aware Δu scaling & RL weight tuner ------------
+use_w_du_scaling     = False
+Va_nominal           = Va_ref
+use_mpc_state_filter = True    # EKF-lite kinematic state filter + wind-rate est before MPC
+use_rl_mpc_tuner     = True    # online RL MLP policy adapts (w_et, w_echi, w_mu, w_du)
+rl_policy_path       = ""      # empty -> built-in mpc_nav/weights/rl_mpc_policy.json
 
 # --------------- Hybrid L1 → MPC (orange) ----------------------------
 use_hybrid_l1_mpc = False

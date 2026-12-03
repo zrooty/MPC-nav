@@ -39,7 +39,8 @@ from mpc_nav.lateral_lqr import LateralLQR
 from mpc_nav.ltv_mpc import LTVMPC_OSQP, MPCWeights
 from mpc_nav.pi_loiter import PILoiter
 from mpc_nav.pid_loiter import PIDLoiter
-from mpc_nav.sensors import SENSOR_NOISE_PRESETS, SensorNoise
+from mpc_nav.rl_tuner import RLWeightTuner
+from mpc_nav.sensors import SENSOR_NOISE_PRESETS, SensorNoise, StateFilter
 from mpc_nav.tecs import TECSController
 from mpc_nav.wind import DRYDEN_PRESETS, DrydenTurbulence, TurbulenceSample
 
@@ -89,7 +90,10 @@ class LiveSimEngine:
 
         self.w_et: float = float(config.w_et)
         self.w_echi: float = float(config.w_echi)
+        self.w_mu: float = float(config.w_mu)
         self.w_du: float = float(config.w_du)
+        self.use_rl_tuner: bool = bool(getattr(config, "use_rl_mpc_tuner", True))
+        self.rl_tuner: RLWeightTuner | None = RLWeightTuner.from_config() or RLWeightTuner()
 
         self.enabled: Dict[str, bool] = {
             "mpc": True,
@@ -115,8 +119,9 @@ class LiveSimEngine:
                              self.bank_limit_deg, d, self.Ts,
                              use_centripetal_ff=config.PID_centripetal_ff)
         weights = MPCWeights(
-            self.w_et, self.w_echi, config.w_mu, config.w_u, config.w_et_T, config.w_echi_T
+            self.w_et, self.w_echi, self.w_mu, config.w_u, config.w_et_T, config.w_echi_T
         )
+        extra_roll_delay = float(getattr(config, "tau_ail", 0.0)) + float(getattr(config, "cmd_delay_s", 0.0))
         self.mpc = LTVMPC_OSQP(
             Ts=self.Ts, N=config.N_horizon, Va_init=config.Va_ref, tau_mu=config.tau_mu,
             bank_limit_deg=self.bank_limit_deg, slew_limit_deg_s=self.slew_limit_deg_s,
@@ -124,7 +129,11 @@ class LiveSimEngine:
             use_groundspeed_mu_ss=True, Va_nominal=config.Va_nominal,
             use_w_du_scaling=config.use_w_du_scaling,
             lateral_lqr=self.lqr, a_p_roll=config.a_p, b_p_roll=config.b_p,
+            extra_roll_delay_s=extra_roll_delay,
         )
+        self.mpc_filter = StateFilter(Ts=self.Ts)
+        if self.rl_tuner is not None:
+            self.rl_tuner.reset()
 
         x0 = make_start_state(
             config.start_pos, config.start_heading_type,
@@ -139,6 +148,7 @@ class LiveSimEngine:
         }
         self.u_cmd: Dict[str, float] = {k: float(config.start_bank) for k in ("mpc", "l1", "pid", "pi")}
         self.u_prev_mpc: float = float(config.start_bank)
+        self.u_prev2_mpc: float = float(config.start_bank)
 
         self.trails: Dict[str, deque] = {
             k: deque([(float(x0[0]), float(x0[1]))], maxlen=self.max_trail)
@@ -288,13 +298,28 @@ class LiveSimEngine:
 
                 if name == "mpc":
                     t0 = time.perf_counter()
-                    u, qpinfo = self.mpc.step(xm[:self.mpc.nx], wk_ctrl, self.u_prev_mpc, V_meas=xm[5])
+                    if getattr(config, "use_mpc_state_filter", True):
+                        xf, wdot_est = self.mpc_filter.update(xm, wk_ctrl)
+                    else:
+                        xf, wdot_est = xm, (0.0, 0.0)
+                    if self.use_rl_tuner and self.rl_tuner is not None:
+                        w_et_r, w_echi_r, w_mu_r, w_du_r = self.rl_tuner.compute_weights(
+                            xf, self.path, wk_ctrl, wdot_est,
+                            self.u_prev_mpc, self.u_prev2_mpc, self.Ts, self.mpc.mu_max,
+                        )
+                        self.w_et, self.w_echi, self.w_mu, self.w_du = w_et_r, w_echi_r, w_mu_r, w_du_r
+                        self.mpc.set_weights(w_et_r, w_echi_r, w_mu_r, w_du_r)
+                    u, qpinfo = self.mpc.step(
+                        xf[:self.mpc.nx], wk_ctrl, self.u_prev_mpc,
+                        V_meas=xf[5], wind_dot=wdot_est,
+                    )
                     self.qp_solve_ms = (time.perf_counter() - t0) * 1e3
                     self.qp_status = str(qpinfo.get("status", ""))
                     it = qpinfo.get("iter", 0)
                     self.qp_iter = int(it) if (it == it) else 0
+                    self.u_prev2_mpc = self.u_prev_mpc
                     self.u_prev_mpc = u
-                    self.mpc_pred = self._predict_mpc_arc(xm, wk_ctrl)
+                    self.mpc_pred = self._predict_mpc_arc(xf, wk_ctrl)
                 elif name == "l1":
                     u = self.l1.command(xm, self.path, config.Va_ref, wk_ctrl)
                 elif name == "pid":
@@ -399,14 +424,21 @@ class LiveSimEngine:
                     self.mpc._z_prev = None
                     self.mpc._y_prev = None
                     self.mpc._reversing = False
+            if "use_rl_tuner" in payload:
+                self.use_rl_tuner = bool(payload["use_rl_tuner"])
+                if self.use_rl_tuner and self.rl_tuner is not None:
+                    self.rl_tuner.reset()
             if "w_et" in payload:
+                self.use_rl_tuner = False
                 self.w_et = float(np.clip(float(payload["w_et"]), 0.2, 20.0))
                 self.mpc.W.w_et = self.w_et
             if "w_echi" in payload:
+                self.use_rl_tuner = False
                 self.w_echi = float(np.clip(float(payload["w_echi"]), 0.2, 20.0))
                 self.mpc.W.w_echi = self.w_echi
             if "w_du" in payload:
-                self.w_du = float(np.clip(float(payload["w_du"]), 10.0, 1000.0))
+                self.use_rl_tuner = False
+                self.w_du = float(np.clip(float(payload["w_du"]), 10.0, 1500.0))
                 self.mpc.w_du = self.w_du
             if "enabled" in payload and isinstance(payload["enabled"], dict):
                 for name in ("mpc", "l1", "pid", "pi"):
@@ -476,8 +508,10 @@ class LiveSimEngine:
                     "turb_p_dps": round(math.degrees(ts.p), 1),
                 },
                 "mpc_weights": {
+                    "use_rl_tuner": self.use_rl_tuner,
                     "w_et": round(self.w_et, 2),
                     "w_echi": round(self.w_echi, 2),
+                    "w_mu": round(self.w_mu, 2),
                     "w_du": round(self.w_du, 1),
                 },
                 "qp": {

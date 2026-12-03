@@ -513,17 +513,21 @@
     <!-- MPC live weights -->
     <div class="section">
       <div class="sec-title"><span>MPC Live Weights</span></div>
+      <label class="chk" style="margin-bottom:8px">
+        <input type="checkbox" id="chkRlTuner" checked />
+        <span>RL Adaptive Weights (online)</span>
+      </label>
       <div class="ctrl">
         <div class="ctrl-head"><span>w_et (cross-track)</span><span id="valWet">3.0</span></div>
-        <input type="range" id="slWet" min="0.5" max="12" step="0.5" value="3" />
+        <input type="range" id="slWet" min="0.5" max="12" step="0.1" value="3" />
       </div>
       <div class="ctrl">
         <div class="ctrl-head"><span>w_echi (course)</span><span id="valWechi">4.0</span></div>
-        <input type="range" id="slWechi" min="0.5" max="12" step="0.5" value="4" />
+        <input type="range" id="slWechi" min="0.5" max="12" step="0.1" value="4" />
       </div>
       <div class="ctrl">
         <div class="ctrl-head"><span>w_du (smoothness)</span><span id="valWdu">300</span></div>
-        <input type="range" id="slWdu" min="20" max="800" step="20" value="300" />
+        <input type="range" id="slWdu" min="20" max="1200" step="20" value="300" />
       </div>
     </div>
   </aside>
@@ -656,6 +660,15 @@
     document.getElementById("valWet").textContent = state.mpc_weights.w_et.toFixed(1);
     document.getElementById("valWechi").textContent = state.mpc_weights.w_echi.toFixed(1);
     document.getElementById("valWdu").textContent = state.mpc_weights.w_du.toFixed(0);
+    const rlChk = document.getElementById("chkRlTuner");
+    if (rlChk) {
+      rlChk.checked = Boolean(state.mpc_weights.use_rl_tuner);
+      if (state.mpc_weights.use_rl_tuner) {
+        document.getElementById("slWet").value = state.mpc_weights.w_et;
+        document.getElementById("slWechi").value = state.mpc_weights.w_echi;
+        document.getElementById("slWdu").value = state.mpc_weights.w_du;
+      }
+    }
 
     // Metrics rows (e_t, RMS, altitude h, aileron da, elevator de)
     const tbody = document.getElementById("metricsBody");
@@ -1077,6 +1090,9 @@
     });
   }
   document.getElementById("chkPred").addEventListener("change", e => { showPred = e.target.checked; });
+  document.getElementById("chkRlTuner").addEventListener("change", e => {
+    sendControl({ use_rl_tuner: e.target.checked });
+  });
 
   // Map click -> move loiter center live
   mapCanvas.addEventListener("click", e => {

@@ -114,6 +114,9 @@ def _write_md_report(path: CirclePath, ets: Dict[str, np.ndarray],
     if getattr(config, "use_dynamic_pressure_roll", False):
         aero_flags.append("q-scaled-roll")
     aero_str = ", ".join(aero_flags) if aero_flags else "ideal"
+    mpc_mode = "RL-Tuned Adaptive" if getattr(config, "use_rl_mpc_tuner", False) else "Fixed-Weight"
+    if getattr(config, "use_mpc_state_filter", False):
+        mpc_mode += " + StateFilter"
     md = f"""# Loiter Controller Comparison — Metrics Report
 
 **Operating point**
@@ -128,6 +131,7 @@ def _write_md_report(path: CirclePath, ets: Dict[str, np.ndarray],
 | Sensor noise | {sensor_noise_str()} |
 | Plant aero | {aero_str} |
 | Actuator lag / delay | servo {tau_ail_ms:.0f} ms / delay {delay_ms:.0f} ms |
+| MPC mode | {mpc_mode} |
 | Sim duration `T_end` | {config.T_end:.0f} s |
 | Outer step `Ts` | {config.Ts:.2f} s |
 | MPC horizon `N` | {config.N_horizon} ({config.N_horizon * config.Ts:.1f} s) |

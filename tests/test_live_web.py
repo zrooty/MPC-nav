@@ -56,6 +56,12 @@ class TestLiveSimEngine(unittest.TestCase):
         self.assertGreater(snap2["uavs"]["mpc"]["v_stall"], 7.5)
         self.assertEqual(snap2["mpc_weights"]["w_et"], 5.0)
         self.assertEqual(snap2["mpc_weights"]["w_du"], 250.0)
+        self.assertFalse(snap2["mpc_weights"]["use_rl_tuner"])
+
+        # Re-enable RL adaptive tuner
+        eng.apply_control({"use_rl_tuner": True})
+        eng.step_once()
+        self.assertTrue(eng.snapshot()["mpc_weights"]["use_rl_tuner"])
 
         # Reset brings t and step back to 0
         eng.apply_control({"action": "reset"})

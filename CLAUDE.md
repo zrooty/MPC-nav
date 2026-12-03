@@ -82,9 +82,14 @@ Shared pieces:
 - **Wind & turbulence**: [wind.py](mpc_nav/wind.py) (`constant`/`rotating`/`gust`/etc.
   plus 3D MIL-F-8785C `DrydenTurbulence` with vertical `wz`: `none`/`light`/`moderate`/`severe`,
   default `"light"`).
-- **Sensor noise**: [sensors.py](mpc_nav/sensors.py) (`SensorNoise`: paired AR(1)
+- **Sensor noise & state filter**: [sensors.py](mpc_nav/sensors.py) (`SensorNoise`: paired AR(1)
   GPS/baro error + white AHRS/gyro/pitot noise, `none`/`low`/`realistic`,
-  default `"realistic"`).
+  default `"realistic"`; `StateFilter`: kinematic complementary filter + wind-rate
+  estimator before MPC).
+- **RL weight tuner**: [rl_tuner.py](mpc_nav/rl_tuner.py) (`MLPWeightPolicy` +
+  `RLWeightTuner`, trained via `scripts/train_rl_mpc.py` to adapt
+  `(w_et, w_echi, w_mu, w_du)` online; weights stored in
+  `mpc_nav/weights/rl_mpc_policy.json`).
 - **Geometry**: [geometry.py](mpc_nav/geometry.py) (`CirclePath`, cross-track
   helpers, start-state).
 - **Outputs**: [metrics.py](mpc_nav/metrics.py) (CSVs **+ human-readable

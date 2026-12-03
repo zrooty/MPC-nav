@@ -45,7 +45,8 @@ class LTVMPC_OSQP:
                  Va_min: float = 6.0, Va_max: float = 60.0,
                  Va_lp_tau: float = 0.4, Va_nominal: float = 17.0,
                  use_w_du_scaling: bool = False,
-                 lateral_lqr=None, a_p_roll: float = 0.0, b_p_roll: float = 0.0):
+                 lateral_lqr=None, a_p_roll: float = 0.0, b_p_roll: float = 0.0,
+                 extra_roll_delay_s: float = 0.0):
         self.Ts = float(Ts)
         self.N = int(N)
         self.Va_model = float(Va_init)        # smoothed for linearisation
@@ -70,8 +71,12 @@ class LTVMPC_OSQP:
             K_p_ail = lateral_lqr.K[0, 1] * lateral_lqr._aileron_scale
             # Closed-loop LQR roll dynamics:
             #   p_dot = -K_phi_cl*(mu - u) + a_eff_cl * p
-            self._K_phi_cl = b_p_roll * K_phi_ail
-            self._a_eff_cl = a_p_roll - b_p_roll * K_p_ail
+            # Account for unmodelled servo lag + transport delay by scaling the
+            # effective roll bandwidth down smoothly when extra_roll_delay_s > 0.
+            delay_s = max(0.0, float(extra_roll_delay_s))
+            bw_scale = self.tau / (self.tau + delay_s) if (delay_s > 0.0 and self.tau > 0.0) else 1.0
+            self._K_phi_cl = b_p_roll * K_phi_ail * (bw_scale * bw_scale)
+            self._a_eff_cl = (a_p_roll - b_p_roll * K_p_ail) * bw_scale
             self.nx = 5
             # Pick RK4 substep so |lam_fast*dt| <= 1.5 (well inside the |lam*dt|<=2.79 stability bound)
             disc = self._a_eff_cl ** 2 - 4.0 * self._K_phi_cl
@@ -275,11 +280,31 @@ class LTVMPC_OSQP:
             out[start:end] = M_full[rows, j]
         return out
 
+    def set_weights(self, w_et: float, w_echi: float,
+                    w_mu: float, w_du: float) -> None:
+        """Update stage & smoothness weights online (e.g. from RL weight tuner)."""
+        self.W.w_et = float(w_et)
+        self.W.w_echi = float(w_echi)
+        self.W.w_mu = float(w_mu)
+        self.w_du = float(w_du)
+
+    @staticmethod
+    def _wind_at_step(wind: Tuple[float, float],
+                      wind_dot: Tuple[float, float],
+                      k: int, Ts: float,
+                      tau_decay: float = 2.0) -> Tuple[float, float]:
+        """Damped wind-rate propagation over the prediction horizon."""
+        if wind_dot[0] == 0.0 and wind_dot[1] == 0.0:
+            return wind
+        dt_eff = tau_decay * (1.0 - math.exp(-(k * Ts) / tau_decay))
+        return (wind[0] + wind_dot[0] * dt_eff, wind[1] + wind_dot[1] * dt_eff)
+
     # ------------------------------------------------------------------
     # Main step
     # ------------------------------------------------------------------
     def step(self, x_cur: np.ndarray, wind: Tuple[float, float],
-             u_prev: float, V_meas: float | None = None) -> Tuple[float, Dict[str, Any]]:
+             u_prev: float, V_meas: float | None = None,
+             wind_dot: Tuple[float, float] = (0.0, 0.0)) -> Tuple[float, Dict[str, Any]]:
         self._update_va_model(V_meas)
 
         # Hysteresis latch for wrong-way reversal (e.g. mid-flight CW <-> CCW flip):
@@ -294,7 +319,7 @@ class LTVMPC_OSQP:
             self._reversing = False
 
         N = self.N
-        x_nom, u_nom_seq = self._build_nominal(x_cur, u_prev, wind)
+        x_nom, u_nom_seq = self._build_nominal(x_cur, u_prev, wind, wind_dot)
 
         # Linearisation around the nominal trajectory (x_nom, u_nom_seq)
         Aks, Bks = [], []
@@ -303,7 +328,7 @@ class LTVMPC_OSQP:
             Aks.append(A_k)
             Bks.append(B_k)
 
-        P_num, q = self._build_cost(x_nom, u_nom_seq, u_prev, wind)
+        P_num, q = self._build_cost(x_nom, u_nom_seq, u_prev, wind, wind_dot)
         A_full, l_vec, u_vec = self._build_constraints(x_nom, u_nom_seq, u_prev, Aks, Bks)
 
         u_cmd, info = self._solve_qp(P_num, q, A_full, l_vec, u_vec, u_nom_seq, u_prev)
@@ -318,7 +343,8 @@ class LTVMPC_OSQP:
         self.Va_model = (1.0 - alpha) * self.Va_model + alpha * v
 
     def _build_nominal(self, x_cur: np.ndarray, u_prev: float,
-                       wind: Tuple[float, float]) -> Tuple[np.ndarray, np.ndarray]:
+                       wind: Tuple[float, float],
+                       wind_dot: Tuple[float, float] = (0.0, 0.0)) -> Tuple[np.ndarray, np.ndarray]:
         """Nominal (x_nom, u_nom_seq) trajectory used for linearisation.
 
         Reuse the previous optimal u-sequence (shifted) when the last solution
@@ -339,7 +365,8 @@ class LTVMPC_OSQP:
         if use_shifted:
             u_nom_seq = np.append(self._u_opt_seq[1:], self._u_opt_seq[-1])
             for k in range(N):
-                x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_nom_seq[k], wind)
+                wk = self._wind_at_step(wind, wind_dot, k, self.Ts)
+                x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_nom_seq[k], wk)
             return x_nom, u_nom_seq
 
         _, echi0, _, _ = self._et_echi_and_C(x_cur, wind)
@@ -353,28 +380,31 @@ class LTVMPC_OSQP:
             u_lim = 0.90 * self.mu_max
             echi_prev = echi0
             for k in range(N):
+                wk = self._wind_at_step(wind, wind_dot, k, self.Ts)
                 if k == 0:
                     echi_k = echi0
                 else:
-                    _, raw_echi_k, _, _ = self._et_echi_and_C(x_nom[k, :], wind)
+                    _, raw_echi_k, _, _ = self._et_echi_and_C(x_nom[k, :], wk)
                     echi_k = echi_prev + wrap(raw_echi_k - echi_prev)
                     echi_prev = echi_k
-                mu_ss_k = self._mu_ss(x_nom[k, :], wind)
+                mu_ss_k = self._mu_ss(x_nom[k, :], wk)
                 u_des = float(np.clip(mu_ss_k + echi_k, -u_lim, u_lim))
                 du = float(np.clip(u_des - u_k_prev, -self.du_max, self.du_max))
                 u_k = float(np.clip(u_k_prev + du, -self.mu_max, self.mu_max))
                 u_nom_seq[k] = u_k
-                x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_k, wind)
+                x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_k, wk)
                 u_k_prev = u_k
             return x_nom, u_nom_seq
 
         u_nom_seq = np.full(N, u_prev, dtype=float)
         for k in range(N):
-            x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_nom_seq[k], wind)
+            wk = self._wind_at_step(wind, wind_dot, k, self.Ts)
+            x_nom[k + 1, :] = self._rk4(x_nom[k, :], u_nom_seq[k], wk)
         return x_nom, u_nom_seq
 
     def _build_cost(self, x_nom: np.ndarray, u_nom_seq: np.ndarray,
-                    u_prev: float, wind: Tuple[float, float]) -> Tuple[np.ndarray, np.ndarray]:
+                    u_prev: float, wind: Tuple[float, float],
+                    wind_dot: Tuple[float, float] = (0.0, 0.0)) -> Tuple[np.ndarray, np.ndarray]:
         """Build upper-triangular P (×2 for OSQP convention) and linear term q.
 
         Decision variables are perturbations:
@@ -414,7 +444,8 @@ class LTVMPC_OSQP:
         # Unwrap e_chi continuously along the horizon and keep reversal turn sign latched.
         echi_prev = None
         for k in range(N):
-            _, echi0, Ck, y0k = self._et_echi_and_C(x_nom[k, :], wind)
+            wk = self._wind_at_step(wind, wind_dot, k, self.Ts)
+            _, echi0, Ck, y0k = self._et_echi_and_C(x_nom[k, :], wk)
             if echi_prev is None:
                 if self._reversing and abs(echi0) > math.radians(120.0):
                     echi_unw = self._rev_sign * abs(echi0)
@@ -426,19 +457,20 @@ class LTVMPC_OSQP:
             y0k[1] = echi_unw
             Q[sx(k), sx(k)] += Ck.T @ Wst @ Ck
             q[sx(k)] += 2.0 * (Ck.T @ Wst @ y0k)
-            mu_ss_k = self._mu_ss(x_nom[k, :], wind)
+            mu_ss_k = self._mu_ss(x_nom[k, :], wk)
             Q[su(k), su(k)] += self.W.w_u * np.eye(nu)
             q[su(k)] += 2.0 * self.W.w_u * (u_nom_seq[k] - mu_ss_k)
 
         # Terminal output cost (continue unwrapped e_chi)
-        _, echi0_T, CT, y0T = self._et_echi_and_C(x_nom[N, :], wind)
+        wN = self._wind_at_step(wind, wind_dot, N, self.Ts)
+        _, echi0_T, CT, y0T = self._et_echi_and_C(x_nom[N, :], wN)
         if echi_prev is not None:
             y0T[1] = echi_prev + wrap(echi0_T - echi_prev)
         Q[sx(N), sx(N)] += CT.T @ WT @ CT
         q[sx(N)] += 2.0 * (CT.T @ WT @ y0T)
 
         # Terminal bank penalty (mu_N - mu_ss)^2
-        mu_ss = self._mu_ss(x_nom[N, :], wind)
+        mu_ss = self._mu_ss(x_nom[N, :], wN)
         mu_nom_N = x_nom[N, 3]
         E_mu = self.E_mu
         Q[sx(N), sx(N)] += self.w_mu_Term * (E_mu.T @ E_mu)

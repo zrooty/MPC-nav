@@ -7,10 +7,11 @@ import numpy as np
 from . import config
 from .geometry import CirclePath, make_start_state, orbit_metrics
 from .wind import DrydenTurbulence, wind_at
-from .sensors import SensorNoise
+from .sensors import SensorNoise, StateFilter
 from .dynamics import ActuatorModel, rk4_step_long
 from .lateral_lqr import LateralLQR
 from .tecs import TECSController
+from .rl_tuner import RLWeightTuner
 from .l1_loiter import L1Loiter
 from .ltv_mpc import LTVMPC_OSQP, MPCWeights
 from .pi_loiter import PILoiter
@@ -29,6 +30,7 @@ def build_controllers() -> Tuple[CirclePath, L1Loiter, L1Loiter, LTVMPC_OSQP,
     weights = MPCWeights(config.w_et, config.w_echi, config.w_mu,
                          config.w_u, config.w_et_T, config.w_echi_T)
     lateral_lqr = LateralLQR()
+    extra_roll_delay = float(getattr(config, "tau_ail", 0.0)) + float(getattr(config, "cmd_delay_s", 0.0))
     mpc = LTVMPC_OSQP(
         Ts=config.Ts, N=config.N_horizon, Va_init=config.Va_ref, tau_mu=config.tau_mu,
         bank_limit_deg=config.bank_limit_deg, slew_limit_deg_s=config.slew_limit_deg_s,
@@ -37,6 +39,7 @@ def build_controllers() -> Tuple[CirclePath, L1Loiter, L1Loiter, LTVMPC_OSQP,
         use_groundspeed_mu_ss=True, Va_nominal=config.Va_nominal,
         use_w_du_scaling=config.use_w_du_scaling,
         lateral_lqr=lateral_lqr, a_p_roll=config.a_p, b_p_roll=config.b_p,
+        extra_roll_delay_s=extra_roll_delay,
     )
     pi = PILoiter(config.PI_Kp, config.PI_Ki, config.bank_limit_deg, l1_dir,
                   config.Ts, use_centripetal_ff=config.PI_centripetal_ff)
@@ -180,6 +183,7 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
     x3 = x1.copy()
     x4 = x1.copy()
     u_prev = float(config.start_bank)
+    u_prev2 = float(config.start_bank)
     tecs1 = TECSController(Ts=config.Ts)
     tecs2 = TECSController(Ts=config.Ts)
     tecs3 = TECSController(Ts=config.Ts)
@@ -192,6 +196,8 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
 
     turb = DrydenTurbulence.from_config()
     sensors = SensorNoise.from_config()
+    mpc_filter = StateFilter(Ts=config.Ts) if getattr(config, "use_mpc_state_filter", True) else None
+    rl_tuner = RLWeightTuner.from_config()
     act1 = ActuatorModel.from_config()
     act2 = ActuatorModel.from_config()
     act3 = ActuatorModel.from_config()
@@ -250,7 +256,16 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
         # ---- Bank commands (using measured states & controller wind estimate wc*)
         u1 = l1_green.command(x1_m, path, config.Va_ref, wc1)
         uL1_cap = l1_orange.command(x2_m, path, config.Va_ref, wc2)
-        uMPC, qpinfo = mpc.step(x2_m[:mpc.nx], wc2, u_prev, V_meas=x2_m[5])
+        if mpc_filter is not None:
+            x2_f, wdot_est = mpc_filter.update(x2_m, wc2)
+        else:
+            x2_f, wdot_est = x2_m, (0.0, 0.0)
+        if rl_tuner is not None:
+            w_et_r, w_echi_r, w_mu_r, w_du_r = rl_tuner.compute_weights(
+                x2_f, path, wc2, wdot_est, u_prev, u_prev2, config.Ts, mpc.mu_max
+            )
+            mpc.set_weights(w_et_r, w_echi_r, w_mu_r, w_du_r)
+        uMPC, qpinfo = mpc.step(x2_f[:mpc.nx], wc2, u_prev, V_meas=x2_f[5], wind_dot=wdot_est)
         u3 = pi.command(x3_m, path, config.Va_ref, wc3)
         u4 = pid.command(x4_m, path, config.Va_ref, wc4)
 
@@ -309,6 +324,7 @@ def simulate(path: CirclePath, l1_green: L1Loiter, l1_orange: L1Loiter,
         HYBlog["rerr"].append(rerr)
         HYBlog["echi_deg"].append(float(np.degrees(echi)))
 
+        u_prev2 = u_prev
         u_prev = u2_applied
 
     # list → np.array

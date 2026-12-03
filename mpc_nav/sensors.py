@@ -134,3 +134,78 @@ class SensorNoise:
 def sensor_noise_str() -> str:
     """Human-readable label for the configured sensor noise level."""
     return str(getattr(config, "sensor_noise_level", "none"))
+
+
+class StateFilter:
+    """Lightweight kinematic complementary filter (EKF-lite) for MPC state & wind rate.
+
+    Predicts horizontal position, heading, and bank angle forward by ``Ts``
+    using the previous state estimate before fusing with noisy measurements,
+    attenuating high-frequency GPS/AHRS/gyro jitter with minimal phase lag.
+    Also estimates the horizontal wind rate ``(wdn, wde)`` for rotating/gusting
+    wind propagation inside the MPC horizon.
+    """
+
+    def __init__(self, Ts: float | None = None,
+                 alpha_pos: float = 0.55,
+                 alpha_chi: float = 0.50,
+                 alpha_mu: float = 0.55,
+                 alpha_p: float = 0.40,
+                 alpha_V: float = 0.45,
+                 alpha_wdot: float = 0.25) -> None:
+        self.Ts = float(config.Ts if Ts is None else Ts)
+        self.alpha_pos = float(alpha_pos)
+        self.alpha_chi = float(alpha_chi)
+        self.alpha_mu = float(alpha_mu)
+        self.alpha_p = float(alpha_p)
+        self.alpha_V = float(alpha_V)
+        self.alpha_wdot = float(alpha_wdot)
+        self.reset()
+
+    def reset(self) -> None:
+        self._x_hat: np.ndarray | None = None
+        self._w_prev: tuple[float, float] | None = None
+        self._wdot: tuple[float, float] = (0.0, 0.0)
+
+    def update(self, x_meas: np.ndarray,
+               wind_est: tuple[float, float]) -> tuple[np.ndarray, tuple[float, float]]:
+        """Fuse ``x_meas`` and ``wind_est``, returning ``(x_filtered, wind_dot_est)``."""
+        xm = np.asarray(x_meas, dtype=float)
+        wn, we = float(wind_est[0]), float(wind_est[1])
+
+        if self._w_prev is None:
+            self._w_prev = (wn, we)
+            self._wdot = (0.0, 0.0)
+        else:
+            dt = max(1e-3, self.Ts)
+            wdn_raw = float(np.clip((wn - self._w_prev[0]) / dt, -1.5, 1.5))
+            wde_raw = float(np.clip((we - self._w_prev[1]) / dt, -1.5, 1.5))
+            aw = self.alpha_wdot
+            self._wdot = (
+                (1.0 - aw) * self._wdot[0] + aw * wdn_raw,
+                (1.0 - aw) * self._wdot[1] + aw * wde_raw,
+            )
+            self._w_prev = (wn, we)
+
+        if self._x_hat is None or len(self._x_hat) != len(xm):
+            self._x_hat = xm.copy()
+            return self._x_hat.copy(), self._wdot
+
+        # Kinematic one-step prediction (zero steady-state lag on curves)
+        xh = self._x_hat
+        V_eff = max(2.0, float(xh[5]))
+        cos_g = math.cos(float(xh[8])) if len(xh) >= 9 else 1.0
+        n_pred = xh[0] + (V_eff * cos_g * math.cos(xh[2]) + wn) * self.Ts
+        e_pred = xh[1] + (V_eff * cos_g * math.sin(xh[2]) + we) * self.Ts
+        chi_pred = wrap(xh[2] + (9.81 / V_eff) * math.tan(xh[3]) * self.Ts)
+        mu_pred = xh[3] + xh[4] * self.Ts
+
+        out = xm.copy()
+        out[0] = n_pred + self.alpha_pos * (xm[0] - n_pred)
+        out[1] = e_pred + self.alpha_pos * (xm[1] - e_pred)
+        out[2] = wrap(chi_pred + self.alpha_chi * wrap(xm[2] - chi_pred))
+        out[3] = mu_pred + self.alpha_mu * (xm[3] - mu_pred)
+        out[4] = xh[4] + self.alpha_p * (xm[4] - xh[4])
+        out[5] = max(1.0, xh[5] + self.alpha_V * (xm[5] - xh[5]))
+        self._x_hat = out.copy()
+        return out, self._wdot
